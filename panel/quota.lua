@@ -197,18 +197,12 @@ function panel:draw(sw, sh)
   core.text(x + 8, y + 4, W - 72, 18, header, "#9aa3ad", 12, text.font, 600)
   han.region(self, "quota.panel", x, y, W, h)
 
-  -- the eye, drawn from shapes: open while the 7d row shows, closed when hidden
-  local ex, ey = x + W - 52, y + 7
-  local ec = self.eye_hover and "#ffffff" or "#9aa3ad"
-  if self.compact then
-    core.rect(ex, ey + 5, 16, 2, ec, 1)
-    for i = 0, 2 do core.rect(ex + 3 + i * 4, ey + 7, 2, 3, ec) end
-  else
-    core.rect(ex, ey, 16, 10, ec, 5)
-    core.rect(ex + 2, ey + 2, 12, 6, "#10141a", 3)
-    core.rect(ex + 5, ey + 2, 6, 6, ec, 3)
-  end
-  han.region(eye, "quota.eye", ex - 5, ey - 6, 26, 22)
+  -- the eye: Windows' icon font (Segoe MDL2 Assets, Windows 10 and 11) has an
+  -- eye outline (View, U+E890) and a slashed eye (Hide, U+ED1A)
+  local ex, ey = x + W - 54, y + 3
+  local glyph = self.compact and "\u{ED1A}" or "\u{E890}"
+  core.text(ex, ey, 22, 20, glyph, self.eye_hover and "#ffffff" or "#9aa3ad", 14, "Segoe MDL2 Assets", 400)
+  han.region(eye, "quota.eye", ex - 2, ey - 2, 26, 24)
 
   core.text(x + W - 24, y + 3, 20, 20, "\u{00d7}", self.hover and "#ffffff" or "#9aa3ad", 16, text.font, 600)
   han.region(close, "quota.close", x + W - 26, y + 1, 24, 24)
