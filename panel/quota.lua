@@ -1,42 +1,75 @@
 -- Claude quota: a small draggable panel with the 5-hour and 7-day usage from
--- gaze's quota log, and a live countdown to each reset.
+-- gaze's quota log, a live countdown to each reset, and the burn rate
+-- projected to that reset.
 --
 --   han run quota          (or a copy of han.exe named quota.exe)
 --
--- Reads the newest line of %LOCALAPPDATA%\gaze\quota.log (or $GAZE_QUOTA_DIR):
+-- Reads %LOCALAPPDATA%\gaze\quota.log (or $GAZE_QUOTA_DIR), one sample a line:
 --   <unix now> <5h pct> <5h resets_at> <7d pct> <7d resets_at>    (-1 = absent)
--- gaze only logs while Claude Code is active, so an old sample is marked.
--- Drag the panel anywhere; the spot is remembered. The x closes it.
+-- gaze logs while Claude Code is active, so an old sample is marked.
 --
+-- Pace: the change across this window's recent samples (last hour for 5h,
+-- last day for 7d), projected to the reset. On each bar a faint segment and a
+-- white tick show where it lands; a red cap means it runs out before the reset.
+--
+-- Drag the panel anywhere; the spot is remembered. The x closes it.
 -- Copy to ~/.han/scripts/quota.lua to change colors, size or thresholds.
 
 local core, text = han.core, han.theme.text
 
-local W, H = 260, 112
+local W, H = 270, 138
 local WARN, ALERT = 50, 80  -- % where a bar turns amber / red (50 = don't start a fleet)
 local COLORS = { ok = "#2e9e4f", warn = "#d99a1e", alert = "#c23b3b" }
 local STALE = 15 * 60       -- seconds: an older sample is marked in the header
+local HISTORY_BYTES = 64 * 1024
+local LOOKBACK_5H = 60 * 60 -- burn rate from the last hour of this window's samples
+local LOOKBACK_7D = 24 * 3600
+local MIN_SPAN = 10 * 60    -- less history than this is too noisy to project
 local LOG = (os.getenv("GAZE_QUOTA_DIR") or ((os.getenv("LOCALAPPDATA") or ".") .. "\\gaze")) .. "\\quota.log"
 
--- the log only grows, so read just its tail
-local function last_line(path)
-  local f = io.open(path, "rb")
-  if not f then return nil end
+-- The newest samples, oldest first. The log only grows, so read its tail.
+local function read_samples()
+  local f = io.open(LOG, "rb")
+  if not f then return {} end
   local size = f:seek("end")
-  f:seek("set", math.max(0, size - 512))
+  f:seek("set", math.max(0, size - HISTORY_BYTES))
   local tail = f:read("a")
   f:close()
-  local last
-  for line in tail:gmatch("[^\r\n]+") do last = line end
-  return last
+  local out, skip = {}, size > HISTORY_BYTES -- a mid-file read starts on a partial line
+  for line in tail:gmatch("[^\r\n]+") do
+    if skip then
+      skip = false
+    else
+      local t, p5, r5, p7, r7 = line:match("^(%d+)\t(%-?[%d.]+)\t(%-?%d+)\t(%-?[%d.]+)\t(%-?%d+)")
+      if t then
+        out[#out + 1] = { t = tonumber(t), p5 = tonumber(p5), r5 = tonumber(r5), p7 = tonumber(p7), r7 = tonumber(r7) }
+      end
+    end
+  end
+  return out
 end
 
-local function read_sample()
-  local line = last_line(LOG)
-  if not line then return nil end
-  local t, p5, r5, p7, r7 = line:match("^(%d+)\t(%-?[%d.]+)\t(%-?%d+)\t(%-?[%d.]+)\t(%-?%d+)")
-  if not t then return nil end
-  return { t = tonumber(t), p5 = tonumber(p5), r5 = tonumber(r5), p7 = tonumber(p7), r7 = tonumber(r7) }
+-- Burn rate for one window, in points per second, from the recent samples that
+-- belong to the same window (same reset time), projected to that reset.
+-- Returns nil with nothing to say, { measuring = true } with too little history,
+-- or { rate, projected, full_in } (full_in only when 100% comes before the reset).
+local function pace(samples, pk, rk, lookback, now)
+  local last = samples[#samples]
+  if not last or last[pk] < 0 or last[rk] <= now then return nil end
+  local first
+  for i = #samples, 1, -1 do
+    local s = samples[i]
+    if s[pk] < 0 or math.abs(s[rk] - last[rk]) > 300 or last.t - s.t > lookback then break end
+    first = s
+  end
+  if not first or last.t - first.t < MIN_SPAN then return { measuring = true } end
+  local rate = (last[pk] - first[pk]) / (last.t - first.t)
+  local p = { rate = rate, projected = last[pk] + rate * (last[rk] - last.t) }
+  if rate > 0 then
+    local full_at = last.t + (100 - last[pk]) / rate
+    if full_at < last[rk] then p.full_in = full_at - now end
+  end
+  return p
 end
 
 local function duration(s)
@@ -47,25 +80,45 @@ local function duration(s)
   return ("%dh %02dm %02ds"):format(s // 3600, s % 3600 // 60, s % 60)
 end
 
+local function short(s)
+  s = math.max(0, math.floor(s))
+  if s >= 86400 then return ("%dd %02dh"):format(s // 86400, s % 86400 // 3600) end
+  if s >= 3600 then return ("%dh %02dm"):format(s // 3600, s % 3600 // 60) end
+  return ("%dm"):format(s // 60)
+end
+
 local function color_for(pct)
   if pct >= ALERT then return COLORS.alert end
   if pct >= WARN then return COLORS.warn end
   return COLORS.ok
 end
 
--- One usage row: label, bar with a tick at WARN, percentage, countdown under it.
-local function row(x, y, label, pct, resets, now)
+-- One usage row: label, bar (fill, projection, tick at WARN), percentage, then
+-- the countdown and the pace line under it. `per` is "h" or "day".
+local function row(x, y, label, pct, resets, now, p, per)
   core.text(x, y, 30, 16, label, text.color, 13, text.font, text.weight)
   local bx, bw = x + 34, W - 34 - 20 - 52
   core.rect(bx, y + 2, bw, 12, "#ffffff1f", 4)
   local known = pct and pct >= 0 and resets and resets > now
   if known then
     local fill = math.floor(bw * math.min(pct, 100) / 100)
+    if p and p.projected and p.rate > 0 then
+      local to = math.floor(bw * math.min(p.projected, 100) / 100)
+      if to > fill then core.rect(bx + fill, y + 2, to - fill, 12, color_for(p.projected) .. "55", 4) end
+    end
     if fill > 0 then core.rect(bx, y + 2, fill, 12, color_for(pct), 4) end
+    if p and p.projected and p.rate > 0 then
+      if p.projected >= 100 then
+        core.rect(bx + bw - 3, y, 3, 16, COLORS.alert) -- runs out before the reset
+      else
+        core.rect(bx + math.floor(bw * p.projected / 100) - 1, y + 1, 2, 14, "#ffffffcc")
+      end
+    end
   end
   core.rect(bx + math.floor(bw * WARN / 100), y, 2, 16, "#ffffff80")
   core.text(bx + bw + 4, y, 48, 16, known and ("%d%%"):format(math.floor(pct + 0.5)) or "--",
     text.color, 13, text.font, text.weight)
+
   local note
   if not pct or pct < 0 then
     note = "no usage yet in this window"
@@ -75,10 +128,28 @@ local function row(x, y, label, pct, resets, now)
     note = "resets in " .. duration(resets - now)
   end
   core.text(bx, y + 16, bw, 16, note, "#c8ccd2", 12, text.font, 400)
+
+  if not known or not p then return end
+  local line, color = nil, "#9aa3ad"
+  if p.measuring then
+    line = "measuring pace..."
+  elseif p.rate <= 0 then
+    line = "pace: flat"
+  elseif p.full_in then
+    line, color = "full in " .. short(p.full_in) .. " at this pace", "#ff8a80"
+  else
+    local rate = per == "h" and ("+%d%%/h"):format(math.floor(p.rate * 3600 + 0.5))
+      or ("+%.1f%%/day"):format(p.rate * 86400)
+    line = ("at reset ~%d%%  (%s)"):format(math.floor(p.projected + 0.5), rate)
+  end
+  core.text(x, y + 32, W - 20, 16, line, color, 12, text.font, 600)
 end
 
+local samples = read_samples()
 local panel = han.add {
-  sample = read_sample(),
+  samples = samples,
+  sample = samples[#samples],
+  pace = pace, -- exposed for tests and for anyone extending the script
   pos = han.load(han.name .. ".pos") or {},
   sw = 0,
   sh = 0,
@@ -103,7 +174,7 @@ function panel:draw(sw, sh)
   if not s then
     header = "no quota log yet"
   elseif now - s.t > STALE then
-    header = "Claude quota - sample " .. duration(now - s.t) .. " old"
+    header = "Claude quota - sample " .. short(now - s.t) .. " old"
   end
   core.text(x + 8, y + 4, W - 40, 18, header, "#9aa3ad", 12, text.font, 600)
   han.region(self, "quota.panel", x, y, W, H)
@@ -112,8 +183,10 @@ function panel:draw(sw, sh)
   han.region(close, "quota.close", x + W - 26, y + 1, 24, 24)
 
   if s then
-    row(x + 10, y + 28, "5h", s.p5, s.r5, now)
-    row(x + 10, y + 70, "7d", s.p7, s.r7, now)
+    self.pace5 = pace(self.samples, "p5", "r5", LOOKBACK_5H, now)
+    self.pace7 = pace(self.samples, "p7", "r7", LOOKBACK_7D, now)
+    row(x + 10, y + 26, "5h", s.p5, s.r5, now, self.pace5, "h")
+    row(x + 10, y + 80, "7d", s.p7, s.r7, now, self.pace7, "day")
   end
 end
 
@@ -138,11 +211,12 @@ function panel:oncancel() self.grab = nil end
 function panel:onenter() self.hover = true end
 function panel:onleave() self.hover = false end
 
--- a new sample every few seconds; the countdowns redraw every second
+-- new samples every few seconds; countdowns and pace redraw every second
 han.every(5000, function()
-  local s = read_sample()
-  local changed = s ~= nil and (panel.sample == nil or s.t ~= panel.sample.t)
-  if s then panel.sample = s end
-  return changed
+  local fresh = read_samples()
+  local newest = fresh[#fresh]
+  if not newest or (panel.sample and newest.t == panel.sample.t) then return false end
+  panel.samples, panel.sample = fresh, newest
+  return true
 end)
 han.every(1000, function() return true end)
