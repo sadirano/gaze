@@ -12,12 +12,14 @@
 -- last day for 7d), projected to the reset. On each bar a faint segment and a
 -- white tick show where it lands; a red cap means it runs out before the reset.
 --
--- Drag the panel anywhere; the spot is remembered. The x closes it.
+-- Drag the panel anywhere; the spot is remembered. The eye hides or shows the
+-- 7-day row (also remembered). The x closes it.
 -- Copy to ~/.han/scripts/quota.lua to change colors, size or thresholds.
 
 local core, text = han.core, han.theme.text
 
-local W, H = 270, 138
+local W = 270
+local H_FULL, H_COMPACT = 138, 82 -- compact = the 5h row only (the eye toggles it)
 local WARN, ALERT = 50, 80  -- % where a bar turns amber / red (50 = don't start a fleet)
 local COLORS = { ok = "#2e9e4f", warn = "#d99a1e", alert = "#c23b3b" }
 local STALE = 15 * 60       -- seconds: an older sample is marked in the header
@@ -157,18 +159,34 @@ local panel = han.add {
 
 local close = { onclick = function() han.quit() end }
 
+panel.compact = panel.pos.compact == true
+
+-- the eye: show or hide the 7-day row, which matters less minute to minute
+local eye = {}
+function eye:onclick()
+  panel.compact = not panel.compact
+  han.save(han.name .. ".pos", { x = panel.pos.x, y = panel.pos.y, compact = panel.compact })
+end
+function eye:onenter() panel.eye_hover = true end
+function eye:onleave() panel.eye_hover = false end
+
+function panel:height()
+  return self.compact and H_COMPACT or H_FULL
+end
+
 -- top-left pixel: the saved spot, or the top-right corner, kept on screen
 function panel:place()
   local x = self.pos.x or (self.sw - W - 24)
   local y = self.pos.y or 24
-  return math.max(0, math.min(x, self.sw - W)), math.max(0, math.min(y, self.sh - H))
+  return math.max(0, math.min(x, self.sw - W)), math.max(0, math.min(y, self.sh - self:height()))
 end
 
 function panel:draw(sw, sh)
   self.sw, self.sh = sw, sh
   local x, y = self:place()
   local now, s = os.time(), self.sample
-  core.rect(x, y, W, H, self.grab and "#1c2430f2" or "#10141ae6", 8)
+  local h = self:height()
+  core.rect(x, y, W, h, self.grab and "#1c2430f2" or "#10141ae6", 8)
 
   local header = "Claude quota"
   if not s then
@@ -176,17 +194,32 @@ function panel:draw(sw, sh)
   elseif now - s.t > STALE then
     header = "Claude quota - sample " .. short(now - s.t) .. " old"
   end
-  core.text(x + 8, y + 4, W - 40, 18, header, "#9aa3ad", 12, text.font, 600)
-  han.region(self, "quota.panel", x, y, W, H)
+  core.text(x + 8, y + 4, W - 72, 18, header, "#9aa3ad", 12, text.font, 600)
+  han.region(self, "quota.panel", x, y, W, h)
+
+  -- the eye, drawn from shapes: open while the 7d row shows, closed when hidden
+  local ex, ey = x + W - 52, y + 7
+  local ec = self.eye_hover and "#ffffff" or "#9aa3ad"
+  if self.compact then
+    core.rect(ex, ey + 5, 16, 2, ec, 1)
+    for i = 0, 2 do core.rect(ex + 3 + i * 4, ey + 7, 2, 3, ec) end
+  else
+    core.rect(ex, ey, 16, 10, ec, 5)
+    core.rect(ex + 2, ey + 2, 12, 6, "#10141a", 3)
+    core.rect(ex + 5, ey + 2, 6, 6, ec, 3)
+  end
+  han.region(eye, "quota.eye", ex - 5, ey - 6, 26, 22)
 
   core.text(x + W - 24, y + 3, 20, 20, "\u{00d7}", self.hover and "#ffffff" or "#9aa3ad", 16, text.font, 600)
   han.region(close, "quota.close", x + W - 26, y + 1, 24, 24)
 
   if s then
     self.pace5 = pace(self.samples, "p5", "r5", LOOKBACK_5H, now)
-    self.pace7 = pace(self.samples, "p7", "r7", LOOKBACK_7D, now)
     row(x + 10, y + 26, "5h", s.p5, s.r5, now, self.pace5, "h")
-    row(x + 10, y + 80, "7d", s.p7, s.r7, now, self.pace7, "day")
+    if not self.compact then
+      self.pace7 = pace(self.samples, "p7", "r7", LOOKBACK_7D, now)
+      row(x + 10, y + 80, "7d", s.p7, s.r7, now, self.pace7, "day")
+    end
   end
 end
 
@@ -204,7 +237,7 @@ function panel:onup()
   self.grab = nil
   local x, y = self:place()
   self.pos = { x = x, y = y }
-  han.save(han.name .. ".pos", self.pos)
+  han.save(han.name .. ".pos", { x = x, y = y, compact = self.compact })
 end
 
 function panel:oncancel() self.grab = nil end
