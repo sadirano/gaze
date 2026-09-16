@@ -1,6 +1,5 @@
 -- Claude quota: a small draggable panel with the 5-hour and 7-day usage from
--- gaze's quota log, a live countdown to each reset, and the burn rate
--- projected to that reset.
+-- gaze's quota log, a live countdown to each reset, and what is left to spend.
 --
 --   han run quota          (or a copy of han.exe named quota.exe)
 --
@@ -8,9 +7,15 @@
 --   <unix now> <5h pct> <5h resets_at> <7d pct> <7d resets_at>    (-1 = absent)
 -- gaze logs while Claude Code is active, so an old sample is marked.
 --
--- Pace: the change across this window's recent samples (last hour for 5h,
--- last day for 7d), projected to the reset. On each bar a faint segment and a
--- white tick show where it lands; a red cap means it runs out before the reset.
+-- 5h pace: the change across this window's recent samples, projected to the
+-- reset. A faint segment and a white tick show where it lands; a red cap means
+-- it runs out before the reset.
+--
+-- The 7-day row is not a rate. Weekly usage can only be spent through 5-hour
+-- blocks - a full block is worth about a tenth of the week - so the question
+-- worth answering is how many blocks are left before the weekly reset against
+-- how many it would take to reach 100%. Falling short wastes allowance: the
+-- stretch of the bar no block can reach is painted faint red.
 --
 -- Drag the panel anywhere; the spot is remembered. The eye hides or shows the
 -- 7-day row (also remembered). The x closes it.
@@ -25,8 +30,12 @@ local COLORS = { ok = "#2e9e4f", warn = "#d99a1e", alert = "#c23b3b" }
 local STALE = 15 * 60       -- seconds: an older sample is marked in the header
 local HISTORY_BYTES = 64 * 1024
 local LOOKBACK_5H = 60 * 60 -- burn rate from the last hour of this window's samples
-local LOOKBACK_7D = 24 * 3600
 local MIN_SPAN = 10 * 60    -- less history than this is too noisy to project
+local BLOCK = 5 * 3600      -- one 5h window
+local RATIO, RATIO_MIN, RATIO_MAX = 0.10, 0.02, 0.5 -- weekly points per 5h point
+local MIN_LEARN = 10        -- 5h points of movement before the log beats RATIO
+local USABLE = 0.5          -- nobody spends every block (sleep, meetings), so
+                            -- needing more than this share of them is tight
 local LOG = (os.getenv("GAZE_QUOTA_DIR") or ((os.getenv("LOCALAPPDATA") or ".") .. "\\gaze")) .. "\\quota.log"
 
 -- The newest samples, oldest first. The log only grows, so read its tail.
@@ -74,6 +83,57 @@ local function pace(samples, pk, rk, lookback, now)
   return p
 end
 
+-- Weekly points per 5-hour point, learned from the log: how far the 7d figure
+-- moved while the 5h figure moved, summed over the samples. A 5h reset breaks
+-- the run, so those steps are skipped. A full block is 100 5h points, so one
+-- block costs 100 * ratio of the week - about 10.
+local function learn_ratio(samples)
+  local d5, d7 = 0, 0
+  for i = 2, #samples do
+    local a, b = samples[i - 1], samples[i]
+    if a.p5 >= 0 and a.p7 >= 0 and b.p5 > a.p5 and b.p7 >= a.p7 and math.abs(a.r5 - b.r5) <= 300 then
+      d5, d7 = d5 + (b.p5 - a.p5), d7 + (b.p7 - a.p7)
+    end
+  end
+  if d5 < MIN_LEARN or d7 <= 0 then return RATIO end
+  return math.max(RATIO_MIN, math.min(RATIO_MAX, d7 / d5))
+end
+
+-- The 5-hour blocks left before the weekly reset against the blocks it would
+-- take to spend the rest of the weekly allowance. Both counts include what is
+-- left of the block running now, plus one for the weekly 5h reset - atypical,
+-- so it is headroom rather than a block to plan on.
+local function blocks(s, ratio, now)
+  if not s or s.p7 < 0 or not s.r7 or s.r7 <= now then return nil end
+  local per_block = 100 * ratio
+  local left = 1
+  if s.r5 and s.r5 > now then
+    left = left + math.floor((s.r7 - s.r5) / BLOCK) + (100 - math.max(s.p5, 0)) / 100
+  else
+    left = left + math.floor((s.r7 - now) / BLOCK)
+  end
+  local b = {
+    ratio = ratio,
+    left = left,
+    needed = (100 - s.p7) / per_block,
+    reach = math.min(100, s.p7 + left * per_block), -- the most the week can reach
+  }
+  b.state = (b.needed > b.left and "short") or (b.needed > b.left * USABLE and "tight") or "ok"
+  return b
+end
+
+-- Underuse is what this says out loud; spending it all is the good outcome.
+local function blocks_line(b)
+  local need, left = math.ceil(b.needed - 0.001), math.floor(b.left)
+  if need <= 0 then return "the weekly allowance is spent", "#9aa3ad" end
+  if b.state == "short" then
+    return ("need %d of %d blocks - %d%% goes unused"):format(need, left, math.floor(100 - b.reach + 0.5)), "#ff8a80"
+  elseif b.state == "tight" then
+    return ("need %d of %d blocks - little slack"):format(need, left), COLORS.warn
+  end
+  return ("need %d of %d blocks"):format(need, left), "#9aa3ad"
+end
+
 local function duration(s)
   s = math.max(0, math.floor(s))
   if s >= 86400 then
@@ -95,21 +155,32 @@ local function color_for(pct)
   return COLORS.ok
 end
 
--- One usage row: label, bar (fill, projection, tick at WARN), percentage, then
--- the countdown and the pace line under it. `per` is "h" or "day".
-local function row(x, y, label, pct, resets, now, p, per)
+-- One usage row: label, bar (fill, what lies ahead, tick at WARN), percentage,
+-- then the countdown and a footer line. `opts` carries either the 5h pace
+-- (`pace` plus `per` for its wording) or the 7d block count (`blocks`).
+local function row(x, y, label, pct, resets, now, opts)
+  local p, b = opts.pace, opts.blocks
   core.text(x, y, 30, 16, label, text.color, 13, text.font, text.weight)
   local bx, bw = x + 34, W - 34 - 20 - 52
   core.rect(bx, y + 2, bw, 12, "#ffffff1f", 4)
   local known = pct and pct >= 0 and resets and resets > now
   if known then
     local fill = math.floor(bw * math.min(pct, 100) / 100)
-    if p and p.projected and p.rate > 0 then
-      local to = math.floor(bw * math.min(p.projected, 100) / 100)
-      if to > fill then core.rect(bx + fill, y + 2, to - fill, 12, color_for(p.projected) .. "55", 4) end
+    -- ahead of the fill: where the pace lands (5h), or the furthest the blocks
+    -- left can reach (7d)
+    local to = b and b.reach or (p and p.rate and p.rate > 0 and p.projected)
+    if to then
+      local tx = math.floor(bw * math.min(to, 100) / 100)
+      if tx > fill then
+        core.rect(bx + fill, y + 2, tx - fill, 12, (b and COLORS.ok or color_for(to)) .. "55", 4)
+      end
+      -- what no block can reach any more is allowance that will be wasted
+      if b and to < 100 then core.rect(bx + tx, y + 2, bw - tx, 12, COLORS.alert .. "44", 4) end
     end
     if fill > 0 then core.rect(bx, y + 2, fill, 12, color_for(pct), 4) end
-    if p and p.projected and p.rate > 0 then
+    if b then
+      core.rect(bx + math.floor(bw * math.min(b.reach, 100) / 100) - 1, y + 1, 2, 14, "#ffffffcc")
+    elseif p and p.projected and p.rate > 0 then
       if p.projected >= 100 then
         core.rect(bx + bw - 3, y, 3, 16, COLORS.alert) -- runs out before the reset
       else
@@ -131,27 +202,34 @@ local function row(x, y, label, pct, resets, now, p, per)
   end
   core.text(bx, y + 16, bw, 16, note, "#c8ccd2", 12, text.font, 400)
 
-  if not known or not p then return end
-  local line, color = nil, "#9aa3ad"
-  if p.measuring then
-    line = "measuring pace..."
-  elseif p.rate <= 0 then
-    line = "pace: flat"
-  elseif p.full_in then
-    line, color = "full in " .. short(p.full_in) .. " at this pace", "#ff8a80"
-  else
-    local rate = per == "h" and ("+%d%%/h"):format(math.floor(p.rate * 3600 + 0.5))
-      or ("+%.1f%%/day"):format(p.rate * 86400)
-    line = ("at reset ~%d%%  (%s)"):format(math.floor(p.projected + 0.5), rate)
+  if not known then return end
+  local line, color
+  if b then
+    line, color = blocks_line(b)
+  elseif p then
+    color = "#9aa3ad"
+    if p.measuring then
+      line = "measuring pace..."
+    elseif p.rate <= 0 then
+      line = "pace: flat"
+    elseif p.full_in then
+      line, color = "full in " .. short(p.full_in) .. " at this pace", "#ff8a80"
+    else
+      line = ("at reset ~%d%%  (+%d%%/%s)"):format(math.floor(p.projected + 0.5),
+        math.floor(p.rate * 3600 + 0.5), opts.per or "h")
+    end
   end
-  core.text(x, y + 32, W - 20, 16, line, color, 12, text.font, 600)
+  if line then core.text(x, y + 32, W - 20, 16, line, color, 12, text.font, 600) end
 end
 
 local samples = read_samples()
 local panel = han.add {
   samples = samples,
   sample = samples[#samples],
-  pace = pace, -- exposed for tests and for anyone extending the script
+  -- exposed for tests and for anyone extending the script
+  pace = pace,
+  blocks = blocks,
+  learn_ratio = learn_ratio,
   pos = han.load(han.name .. ".pos") or {},
   sw = 0,
   sh = 0,
@@ -209,10 +287,10 @@ function panel:draw(sw, sh)
 
   if s then
     self.pace5 = pace(self.samples, "p5", "r5", LOOKBACK_5H, now)
-    row(x + 10, y + 26, "5h", s.p5, s.r5, now, self.pace5, "h")
+    row(x + 10, y + 26, "5h", s.p5, s.r5, now, { pace = self.pace5, per = "h" })
     if not self.compact then
-      self.pace7 = pace(self.samples, "p7", "r7", LOOKBACK_7D, now)
-      row(x + 10, y + 80, "7d", s.p7, s.r7, now, self.pace7, "day")
+      self.blocks7 = blocks(s, learn_ratio(self.samples), now)
+      row(x + 10, y + 80, "7d", s.p7, s.r7, now, { blocks = self.blocks7 })
     end
   end
 end
