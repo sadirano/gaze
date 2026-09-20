@@ -3,8 +3,16 @@
 --
 --   han run quota          (or a copy of han.exe named quota.exe)
 --
--- Reads %LOCALAPPDATA%\gaze\quota.log (or $GAZE_QUOTA_DIR), one sample a line:
+-- Reads %LOCALAPPDATA%\gaze\quota-claude.log (or $GAZE_QUOTA_DIR), one sample
+-- a line: a unix timestamp, then one `<window>=<used pct>` field per allowance
+-- window, `@<reset unix>` when the payload carried one, tab separated:
+--   1789924544  5h=4@1789942200  7d=47@1790434800
+-- A window the payload did not report is simply absent from the line.
+-- gaze keeps one log per tool that reports to it, which is why the name has
+-- "claude" in it; before 2026-09-20 it kept one positional
 --   <unix now> <5h pct> <5h resets_at> <7d pct> <7d resets_at>    (-1 = absent)
+-- and renamed that file to quota-v1.log when it changed. An older gaze still
+-- writing quota.log is read too, in that older shape.
 -- gaze logs while Claude Code is active, so an old sample is marked.
 --
 -- 5h pace: the change across this window's recent samples, projected to the
@@ -36,11 +44,39 @@ local RATIO, RATIO_MIN, RATIO_MAX = 0.10, 0.02, 0.5 -- weekly points per 5h poin
 local MIN_LEARN = 10        -- 5h points of movement before the log beats RATIO
 local USABLE = 0.5          -- nobody spends every block (sleep, meetings), so
                             -- needing more than this share of them is tight
-local LOG = (os.getenv("GAZE_QUOTA_DIR") or ((os.getenv("LOCALAPPDATA") or ".") .. "\\gaze")) .. "\\quota.log"
+local DIR = os.getenv("GAZE_QUOTA_DIR") or ((os.getenv("LOCALAPPDATA") or ".") .. "\\gaze")
+local SOURCE = os.getenv("GAZE_SOURCE") or "claude"
+local LOG = ("%s\\quota-%s.log"):format(DIR, SOURCE)
+local LOG_OLD = DIR .. "\\quota.log" -- a gaze from before the per-tool logs
+
+-- One line of either shape, as the panel's own five numbers, -1 for a window
+-- the sample does not carry. A named field is the new shape; anything else is
+-- read positionally, which is what the old log held.
+local function parse(line)
+  local t, rest = line:match("^(%d+)\t(.*)$")
+  if not t then return nil end
+  local s = { t = tonumber(t), p5 = -1, r5 = -1, p7 = -1, r7 = -1 }
+  if rest:find("=", 1, true) then
+    for field in rest:gmatch("[^\t]+") do
+      local name, pct, reset = field:match("^([%w._-]+)=(%-?[%d.]+)@?(%d*)$")
+      if name == "5h" then
+        s.p5, s.r5 = tonumber(pct), tonumber(reset) or -1
+      elseif name == "7d" then
+        s.p7, s.r7 = tonumber(pct), tonumber(reset) or -1
+      end
+    end
+    if s.p5 < 0 and s.p7 < 0 then return nil end
+    return s
+  end
+  local p5, r5, p7, r7 = rest:match("^(%-?[%d.]+)\t(%-?%d+)\t(%-?[%d.]+)\t(%-?%d+)")
+  if not p5 then return nil end
+  s.p5, s.r5, s.p7, s.r7 = tonumber(p5), tonumber(r5), tonumber(p7), tonumber(r7)
+  return s
+end
 
 -- The newest samples, oldest first. The log only grows, so read its tail.
 local function read_samples()
-  local f = io.open(LOG, "rb")
+  local f = io.open(LOG, "rb") or io.open(LOG_OLD, "rb")
   if not f then return {} end
   local size = f:seek("end")
   f:seek("set", math.max(0, size - HISTORY_BYTES))
@@ -51,10 +87,8 @@ local function read_samples()
     if skip then
       skip = false
     else
-      local t, p5, r5, p7, r7 = line:match("^(%d+)\t(%-?[%d.]+)\t(%-?%d+)\t(%-?[%d.]+)\t(%-?%d+)")
-      if t then
-        out[#out + 1] = { t = tonumber(t), p5 = tonumber(p5), r5 = tonumber(r5), p7 = tonumber(p7), r7 = tonumber(r7) }
-      end
+      local s = parse(line)
+      if s then out[#out + 1] = s end
     end
   end
   return out
