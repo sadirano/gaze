@@ -1,9 +1,10 @@
--- Claude quota: a small draggable panel with the 5-hour and 7-day usage from
--- gaze's quota log, a live countdown to each reset, and what is left to spend.
+-- A draggable panel for any gaze source and its named allowance windows.
 --
---   han run quota          (or a copy of han.exe named quota.exe)
+--   han run quota                        Claude (the default)
+--   han run --name quota-codex quota codex
+--   han run --name quota-agy quota agy
 --
--- Reads %LOCALAPPDATA%\gaze\quota-claude.log (or $GAZE_QUOTA_DIR), one sample
+-- Reads %LOCALAPPDATA%\gaze\quota-<source>.log (or $GAZE_QUOTA_DIR), one sample
 -- a line: a unix timestamp, then one `<window>=<used pct>` field per allowance
 -- window, `@<reset unix>` when the payload carried one, tab separated:
 --   1789924544  5h=4@1789942200  7d=47@1790434800
@@ -13,7 +14,7 @@
 --   <unix now> <5h pct> <5h resets_at> <7d pct> <7d resets_at>    (-1 = absent)
 -- and renamed that file to quota-v1.log when it changed. An older gaze still
 -- writing quota.log is read too, in that older shape.
--- gaze logs while Claude Code is active, so an old sample is marked.
+-- Old samples are marked. A missing reset does not hide a known percentage.
 --
 -- 5h pace: the change across this window's recent samples, projected to the
 -- reset. A faint segment and a white tick show where it lands; a red cap means
@@ -25,14 +26,15 @@
 -- how many it would take to reach 100%. Falling short wastes allowance: the
 -- stretch of the bar no block can reach is painted faint red.
 --
--- Drag the panel anywhere; the spot is remembered. The eye hides or shows the
--- 7-day row (also remembered). The x closes it.
+-- Claude alone gets the estimates below. Other providers' allowance windows
+-- do not imply Claude's block-to-week relationship.
+-- The eye toggles the first row versus every window. The x closes the panel.
 -- Copy to ~/.han/scripts/quota.lua to change colors, size or thresholds.
 
 local core, text = han.core, han.theme.text
 
-local W = 270
-local H_FULL, H_COMPACT = 138, 82 -- compact = the 5h row only (the eye toggles it)
+local W = 340
+local ROW_HEIGHT = 72
 local WARN, ALERT = 50, 80  -- % where a bar turns amber / red (50 = don't start a fleet)
 local COLORS = { ok = "#2e9e4f", warn = "#d99a1e", alert = "#c23b3b" }
 local STALE = 15 * 60       -- seconds: an older sample is marked in the header
@@ -45,38 +47,42 @@ local MIN_LEARN = 10        -- 5h points of movement before the log beats RATIO
 local USABLE = 0.5          -- nobody spends every block (sleep, meetings), so
                             -- needing more than this share of them is tight
 local DIR = os.getenv("GAZE_QUOTA_DIR") or ((os.getenv("LOCALAPPDATA") or ".") .. "\\gaze")
-local SOURCE = os.getenv("GAZE_SOURCE") or "claude"
+local SOURCE = core.args[2] or os.getenv("GAZE_SOURCE") or "claude"
+assert(SOURCE:match("^[%w._-]+$") and #SOURCE <= 32, "invalid quota source")
+local TITLE = ({ claude = "Claude", codex = "Codex", agy = "Antigravity" })[SOURCE] or SOURCE
 local LOG = ("%s\\quota-%s.log"):format(DIR, SOURCE)
 local LOG_OLD = DIR .. "\\quota.log" -- a gaze from before the per-tool logs
 
--- One line of either shape, as the panel's own five numbers, -1 for a window
--- the sample does not carry. A named field is the new shape; anything else is
--- read positionally, which is what the old log held.
+-- Keep all named windows, plus the legacy fields used by Claude's estimates.
 local function parse(line)
   local t, rest = line:match("^(%d+)\t(.*)$")
   if not t then return nil end
-  local s = { t = tonumber(t), p5 = -1, r5 = -1, p7 = -1, r7 = -1 }
+  local s = { t = tonumber(t), p5 = -1, r5 = -1, p7 = -1, r7 = -1, windows = {} }
   if rest:find("=", 1, true) then
     for field in rest:gmatch("[^\t]+") do
       local name, pct, reset = field:match("^([%w._-]+)=(%-?[%d.]+)@?(%d*)$")
-      if name == "5h" then
-        s.p5, s.r5 = tonumber(pct), tonumber(reset) or -1
-      elseif name == "7d" then
-        s.p7, s.r7 = tonumber(pct), tonumber(reset) or -1
+      pct, reset = tonumber(pct), tonumber(reset) or -1
+      if name and pct and pct >= 0 and pct <= 100 then
+        s.windows[#s.windows + 1] = { name = name, pct = pct, reset = reset }
+        if name == "5h" then s.p5, s.r5 = pct, reset end
+        if name == "7d" then s.p7, s.r7 = pct, reset end
       end
     end
-    if s.p5 < 0 and s.p7 < 0 then return nil end
+    if #s.windows == 0 then return nil end
     return s
   end
   local p5, r5, p7, r7 = rest:match("^(%-?[%d.]+)\t(%-?%d+)\t(%-?[%d.]+)\t(%-?%d+)")
   if not p5 then return nil end
   s.p5, s.r5, s.p7, s.r7 = tonumber(p5), tonumber(r5), tonumber(p7), tonumber(r7)
+  s.windows = { { name = "5h", pct = s.p5, reset = s.r5 }, { name = "7d", pct = s.p7, reset = s.r7 } }
   return s
 end
 
 -- The newest samples, oldest first. The log only grows, so read its tail.
 local function read_samples()
-  local f = io.open(LOG, "rb") or io.open(LOG_OLD, "rb")
+  -- Only Claude ever owned the legacy log. Falling back for another source
+  -- would put Claude's usage under a Codex or Antigravity heading.
+  local f = io.open(LOG, "rb") or (SOURCE == "claude" and io.open(LOG_OLD, "rb"))
   if not f then return {} end
   local size = f:seek("end")
   f:seek("set", math.max(0, size - HISTORY_BYTES))
@@ -194,10 +200,11 @@ end
 -- (`pace` plus `per` for its wording) or the 7d block count (`blocks`).
 local function row(x, y, label, pct, resets, now, opts)
   local p, b = opts.pace, opts.blocks
-  core.text(x, y, 30, 16, label, text.color, 13, text.font, text.weight)
-  local bx, bw = x + 34, W - 34 - 20 - 52
+  core.text(x, y, W - 20, 16, label, text.color, 13, text.font, text.weight)
+  y = y + 18
+  local bx, bw = x, W - 20 - 52
   core.rect(bx, y + 2, bw, 12, "#ffffff1f", 4)
-  local known = pct and pct >= 0 and resets and resets > now
+  local known = pct and pct >= 0 and (not resets or resets < 0 or resets > now)
   if known then
     local fill = math.floor(bw * math.min(pct, 100) / 100)
     -- ahead of the fill: where the pace lands (5h), or the furthest the blocks
@@ -229,7 +236,9 @@ local function row(x, y, label, pct, resets, now, opts)
   local note
   if not pct or pct < 0 then
     note = "no usage yet in this window"
-  elseif not resets or resets <= now then
+  elseif not resets or resets < 0 then
+    note = "reset time not reported"
+  elseif resets <= now then
     note = "reset - waiting for a new sample"
   else
     note = "resets in " .. duration(resets - now)
@@ -273,7 +282,7 @@ local close = { onclick = function() han.quit() end }
 
 panel.compact = panel.pos.compact == true
 
--- the eye: show or hide the 7-day row, which matters less minute to minute
+-- the eye: show the first window alone, or every window
 local eye = {}
 function eye:onclick()
   panel.compact = not panel.compact
@@ -283,7 +292,20 @@ function eye:onenter() panel.eye_hover = true end
 function eye:onleave() panel.eye_hover = false end
 
 function panel:height()
-  return self.compact and H_COMPACT or H_FULL
+  return 30 + ROW_HEIGHT * (self.compact and 1 or #self:windows())
+end
+
+function panel:windows()
+  if SOURCE == "claude" then
+    local s = self.sample or {}
+    local windows = { { name = "5h", pct = s.p5 or -1, reset = s.r5 or -1 },
+      { name = "7d", pct = s.p7 or -1, reset = s.r7 or -1 } }
+    for _, window in ipairs(s.windows or {}) do
+      if window.name ~= "5h" and window.name ~= "7d" then windows[#windows + 1] = window end
+    end
+    return windows
+  end
+  return self.sample and self.sample.windows or {}
 end
 
 -- top-left pixel: the saved spot, or the top-right corner, kept on screen
@@ -300,11 +322,11 @@ function panel:draw(sw, sh)
   local h = self:height()
   core.rect(x, y, W, h, self.grab and "#1c2430f2" or "#10141ae6", 8)
 
-  local header = "Claude quota"
+  local header = TITLE .. " quota"
   if not s then
     header = "no quota log yet"
   elseif now - s.t > STALE then
-    header = "Claude quota - sample " .. short(now - s.t) .. " old"
+    header = TITLE .. " quota - sample " .. short(now - s.t) .. " old"
   end
   core.text(x + 8, y + 4, W - 72, 18, header, "#9aa3ad", 12, text.font, 600)
   han.region(self, "quota.panel", x, y, W, h)
@@ -320,11 +342,17 @@ function panel:draw(sw, sh)
   han.region(close, "quota.close", x + W - 26, y + 1, 24, 24)
 
   if s then
-    self.pace5 = pace(self.samples, "p5", "r5", LOOKBACK_5H, now)
-    row(x + 10, y + 26, "5h", s.p5, s.r5, now, { pace = self.pace5, per = "h" })
-    if not self.compact then
-      self.blocks7 = blocks(s, learn_ratio(self.samples), now)
-      row(x + 10, y + 80, "7d", s.p7, s.r7, now, { blocks = self.blocks7 })
+    for i, window in ipairs(self:windows()) do
+      if self.compact and i > 1 then break end
+      local opts = {}
+      -- Claude's block-to-week estimate is a provider-specific assumption.
+      -- Other providers get their reported values, not a guessed conversion.
+      if SOURCE == "claude" and window.name == "5h" then
+        opts.pace = pace(self.samples, "p5", "r5", LOOKBACK_5H, now)
+      elseif SOURCE == "claude" and window.name == "7d" then
+        opts.blocks = blocks(s, learn_ratio(self.samples), now)
+      end
+      row(x + 10, y + 26 + (i - 1) * ROW_HEIGHT, window.name, window.pct, window.reset, now, opts)
     end
   end
 end
@@ -354,7 +382,8 @@ function panel:onleave() self.hover = false end
 han.every(5000, function()
   local fresh = read_samples()
   local newest = fresh[#fresh]
-  if not newest or (panel.sample and newest.t == panel.sample.t) then return false end
+  -- A collector may publish two changed samples in the same second.
+  if not newest then return false end
   panel.samples, panel.sample = fresh, newest
   return true
 end)

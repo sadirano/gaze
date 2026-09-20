@@ -8,6 +8,8 @@ local tmp = ((os.getenv("TEMP") or "."):gsub("\\", "/")) .. ("/han-quota-test-%d
 assert(fs.mkdir(tmp), "could not make " .. tmp)
 
 local T = { texts = {}, now = 1789925852 }
+local real_time = os.time
+os.time = function() return T.now end
 
 local function write(path, data)
   local f = assert(io.open(path, "wb"))
@@ -20,7 +22,7 @@ end
 local real_getenv = os.getenv
 os.getenv = function(k)
   if k == "GAZE_QUOTA_DIR" then return tmp end
-  if k == "GAZE_SOURCE" then return nil end
+  if k == "GAZE_SOURCE" then return T.source end
   return real_getenv(k)
 end
 
@@ -90,6 +92,33 @@ start()
 assert(drew("no quota log yet"), "with no log the header says exactly that: " .. shown())
 assert(not drew("0%"), "and nothing pretends the windows are empty: " .. shown())
 
+-- Arbitrary buckets must survive parsing and have room for their whole name.
+T.source = "agy"
+write(tmp .. "/quota-agy.log", "1789925852\tgemini-3-pro=27\tfast=50@1789942200\tthird=0\n")
+start()
+assert(drew("Antigravity quota"), shown())
+assert(drew("gemini-3-pro") and drew("fast") and drew("third"), shown())
+assert(drew("27%") and drew("50%") and drew("0%"), shown())
+assert(drew("reset time not reported"), "missing reset must not hide known usage: " .. shown())
+
+T.source = "codex"
+write(tmp .. "/quota.log", "1789925852\t99\t1789942200\t98\t1790434800\n")
+start()
+assert(drew("no quota log yet") and not drew("99%"), "never borrow another provider's legacy log")
+write(tmp .. "/quota-codex.log", "1789925852\t5h=19@1789943916\t7d=3@1790530716\textra.15m=42\n")
+start()
+assert(drew("Codex quota") and drew("19%") and drew("3%") and drew("extra.15m"), shown())
+assert(not shown():find("blocks"), "Claude's weekly conversion does not apply to Codex")
+
+-- A malformed sibling does not hide valid buckets or masquerade as zero.
+write(tmp .. "/quota-codex.log", "1789925852\tbroken=...\tover=101\tnegative=-2\tvalid=12\n")
+start()
+assert(drew("valid") and drew("12%") and not drew("broken") and not drew("101%"), shown())
+
+T.now = T.now + 1000
+start()
+assert(shown():find("sample 16m old", 1, true), "old samples are marked: " .. shown())
+
 -- Every bundled script at least compiles. They ship as bytes in the exe, so a
 -- syntax error in one of them otherwise first shows up at runtime, in a
 -- windowed app whose only output is a log file.
@@ -98,3 +127,4 @@ for key, src in pairs(bundled) do
 end
 
 os.getenv = real_getenv
+os.time = real_time
