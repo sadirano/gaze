@@ -126,5 +126,22 @@ for key, src in pairs(bundled) do
   assert(load(src, "=" .. key), "bundled " .. key .. " does not compile")
 end
 
+-- Saved state replaces the prior version and leaves no staging file behind.
+local state_path = tmp .. "/.han/state/quota-atomic.lua"
+han.save("quota-atomic", { count = 1, label = "first" })
+han.save("quota-atomic", { count = 2, label = "second" })
+local saved = assert(han.load("quota-atomic"))
+assert(saved.count == 2 and saved.label == "second")
+assert(not io.open(state_path .. ".tmp", "rb"), "successful save left a temp file")
+
+local real_replace = han.core.replace
+han.core.replace = function() return nil, "replace blocked" end
+local ok, err = pcall(han.save, "quota-atomic", { count = 3 })
+han.core.replace = real_replace
+assert(not ok and err:find("replace blocked", 1, true), "replace failure must surface")
+assert(han.load("quota-atomic").count == 2, "replace failure lost the previous state")
+assert(not io.open(state_path .. ".tmp", "rb"), "failed save left a temp file")
+assert(os.remove(state_path))
+
 os.getenv = real_getenv
 os.time = real_time
