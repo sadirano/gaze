@@ -138,9 +138,7 @@ pub fn readLogTail(a: Allocator, io: Io, base: []const u8, tool: []const u8, max
     // Start without earlier context, while still expiring fields in the first row.
     var previous: [names.len]?Point = @splat(null);
     for (rows) |*row| {
-        for (&row.fields, 0..) |*field, i| {
-            field.* = quota.reconcileWindow(previous[i], field.*, row.ts);
-        }
+        quota.reconcileFields(&previous, &row.fields, row.ts);
         previous = row.fields;
     }
     return rows;

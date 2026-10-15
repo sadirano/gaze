@@ -186,7 +186,7 @@ fn syncSource(a: Allocator, io: Io, db: *sqlite.Db, dir: []const u8, source: []c
                     skipped += 1;
                 } else if (report.parseLine(line[0..line_len])) |parsed| {
                     var row = parsed;
-                    for (&row.fields, 0..) |*field, i| field.* = quota.reconcileWindow(previous[i], field.*, row.ts);
+                    quota.reconcileFields(&previous, &row.fields, row.ts);
                     previous = row.fields;
                     try record.bindText(1, source);
                     try record.bindI64(2, @intCast(line_start));

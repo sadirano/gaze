@@ -121,6 +121,58 @@ pub fn reconcileWindow(prev: ?Reading, incoming: ?Reading, now: i64) ?Reading {
     return if (current.pct > 0) current else old;
 }
 
+/// Both readings name the same running window: neither expired, resets within
+/// tolerance.
+fn sameRunning(prev: ?Reading, incoming: ?Reading, now: i64) ?[2]Reading {
+    const old = prev orelse return null;
+    const inc = incoming orelse return null;
+    if (old.reset == absent or inc.reset == absent) return null;
+    if (now >= old.reset or inc.reset <= now) return null;
+    if (@abs(@as(i128, inc.reset) - old.reset) > reset_tolerance_s) return null;
+    return .{ old, inc };
+}
+
+/// The incoming reading raises a running window. Only the freshest session can
+/// do that, so the sample carrying it is current, never a stale replay.
+pub fn advances(prev: ?Reading, incoming: ?Reading, now: i64) bool {
+    const pair = sameRunning(prev, incoming, now) orelse return false;
+    return pair[1].pct > pair[0].pct;
+}
+
+/// How far a live sample must lower a running window before it counts as a
+/// real drop rather than the source's own one-point rounding flips.
+pub const drop_noise_pct: i64 = 5;
+
+/// `reconcileWindow`, except that a `live` sample (one that advanced some
+/// window) may also lower a running window by more than `drop_noise_pct`:
+/// usage really can drop mid-window, with the reset unchanged.
+pub fn reconcileLive(prev: ?Reading, incoming: ?Reading, now: i64, live: bool) ?Reading {
+    if (live) if (sameRunning(prev, incoming, now)) |pair| {
+        if (pair[0].pct - pair[1].pct > drop_noise_pct) return .{ .pct = pair[1].pct, .reset = pair[0].reset };
+    };
+    return reconcileWindow(prev, incoming, now);
+}
+
+/// Reconcile one log row's fields, in place, against the row before it.
+pub fn reconcileFields(prev: []const ?Reading, fields: []?Reading, now: i64) void {
+    var live = false;
+    for (prev, fields) |p, f| live = live or advances(p, f, now);
+    for (prev, fields) |p, *f| f.* = reconcileLive(p, f.*, now, live);
+}
+
+test "a sample that advances one window may lower another" {
+    const prev = [_]?Reading{ .{ .pct = 85, .reset = 2000 }, .{ .pct = 99, .reset = 9000 } };
+    var live = [_]?Reading{ .{ .pct = 86, .reset = 2000 }, .{ .pct = 51, .reset = 9000 } };
+    reconcileFields(&prev, &live, 1000);
+    try std.testing.expectEqualDeep([_]?Reading{ .{ .pct = 86, .reset = 2000 }, .{ .pct = 51, .reset = 9000 } }, live);
+    var stale = [_]?Reading{ .{ .pct = 85, .reset = 2000 }, .{ .pct = 51, .reset = 9000 } };
+    reconcileFields(&prev, &stale, 1000);
+    try std.testing.expectEqualDeep(prev, stale);
+    var new_window = [_]?Reading{ .{ .pct = 1, .reset = 20000 }, .{ .pct = 51, .reset = 9000 } };
+    reconcileFields(&prev, &new_window, 1000);
+    try std.testing.expectEqual(@as(i64, 99), new_window[1].?.pct);
+}
+
 test "reconcileWindow rejects expired incoming readings" {
     const running: Reading = .{ .pct = 35, .reset = 2000 };
     const expired: Reading = .{ .pct = 20, .reset = 1000 };
@@ -193,11 +245,15 @@ fn matchingIncoming(prev_name: []const u8, incoming: []const Window) ?usize {
 
 /// Reconcile by name while reserving capacity for running previous windows.
 fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) Sample {
+    var live = false;
+    for (prev) |w| if (matchingIncoming(w.name, s.windows)) |j| {
+        live = live or advances(reading(w), reading(s.windows[j]), s.now);
+    };
     var kept: [max_windows]bool = @splat(false);
     var reserved: usize = 0;
     for (prev, 0..) |w, i| {
         const incoming_index = matchingIncoming(w.name, s.windows);
-        const next = reconcileWindow(reading(w), if (incoming_index) |j| reading(s.windows[j]) else null, s.now);
+        const next = reconcileLive(reading(w), if (incoming_index) |j| reading(s.windows[j]) else null, s.now, live);
         kept[i] = next != null;
         if (kept[i]) reserved += 1;
     }
@@ -211,7 +267,7 @@ fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) S
             old = p;
             break;
         };
-        const next = reconcileWindow(if (old) |p| reading(p) else null, reading(w), s.now) orelse continue;
+        const next = reconcileLive(if (old) |p| reading(p) else null, reading(w), s.now, live) orelse continue;
         if (old == null) {
             if (reserved + new_count >= max_windows) continue;
             new_count += 1;
