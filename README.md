@@ -123,8 +123,8 @@ things, and they are the entire performance story:
   spawning `hoot count` (~26ms) or linking SQLite. Linking would be an 11MB
   vendored dependency to save ~25ms on a number that changes maybe once an hour.
 
-Both are therefore **polled on an interval** and cached in the temp dir, keyed
-per repo. Between polls they are read from the cache, which is why the typical
+Both are therefore **polled on an interval** and cached in the temp dir (git keyed
+per repo, the hoot count shared). Between polls they are read from the cache, which is why the typical
 render is 7ms. Both can lag by up to their interval - that is the deliberate
 trade. A failed poll is cached too, and each spawn has a deadline (1s for git,
 0.5s for hoot), so a missing or hung binary costs one attempt per interval and
@@ -189,7 +189,8 @@ unix timestamp followed by one field per allowance window, tab separated:
 ```
 
 Each field is `<window>=<used percent>` plus `@<reset unix>` when the payload
-said one. Windows keep the payload's own order, a window the payload did not
+said one. Windows keep the payload's own order (Antigravity's, a map, are sorted by
+name), a window the payload did not
 report is simply absent, and the names are cut to 32 characters of
 `[A-Za-z0-9._-]` - so a bucket id can never split a field or put a non-ASCII
 byte in the log. Antigravity reports what is *left*; gaze inverts it, so the log
@@ -333,8 +334,8 @@ Codex's runtime even when it can read project files.
 ## Development
 
 ```
-zig build test         # every unit test plus the Codex protocol tests
-zig build test-codex   # just the Codex collector's
+zig build test         # every unit test plus the Codex and database e2e tests
+zig build test-codex   # unit tests plus the Codex protocol tests
 ```
 
 Neither needs a Codex account or the network. `docs/agent-notes.md` covers the
