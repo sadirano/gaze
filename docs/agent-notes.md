@@ -132,9 +132,13 @@ from the status-line render path (its log parser and ratio learner are, through
 quota logs into `quota.db` beside them. The logs remain authoritative, and a
 `rows` or `query` call syncs the index before reading it. `gaze.exe` does not
 link SQLite or call this executable on a render. The schema starts at version
-1 (`PRAGMA user_version`); the reconcile `rule_version` starts at 1 in
+1 (`PRAGMA user_version`); the reconcile `rule_version` lives in
 `src/db.zig`. Bump `rule_version` whenever `parseLine` or
 `quota.reconcileWindow` changes meaning, so the next sync rebuilds the index.
+
+A weekly-only allowance (Agy's `gemini-argon-wtu-weekly`) goes in
+`weekly_specs`, not `specs`: with no 5h window there is no block or ratio, so
+the report shows its level, reset and even burn, and no pace glyph.
 
 ## Pace glyphs
 

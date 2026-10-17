@@ -6,7 +6,7 @@ const sqlite = @import("sqlite.zig");
 const report = @import("quota_report.zig");
 const quota = @import("quota.zig");
 
-pub const rule_version: i64 = 1;
+pub const rule_version: i64 = 2;
 pub const schema_version: i64 = 1;
 const max_line = 4096;
 const chunk_size = 64 * 1024;
@@ -554,7 +554,7 @@ test "older rule rebuilds and newer rule is untouched" {
     const rebuilt = try sync(a, io, dir, 1000, 200, false);
     try std.testing.expectEqual(@as(usize, 1), rebuilt[0].added);
     try d.open(db_path, 1000);
-    try d.exec("UPDATE meta SET value='2' WHERE key='rule_version'");
+    try d.exec(std.fmt.comptimePrint("UPDATE meta SET value='{d}' WHERE key='rule_version'", .{rule_version + 1}));
     d.close();
     const before = try Io.Dir.cwd().readFileAlloc(io, db_path, a, .limited(16 * 1024 * 1024));
     try std.testing.expectError(error.NewerDatabase, sync(a, io, dir, 1000, 300, false));
@@ -674,7 +674,7 @@ test "locked version recheck rejects rule upgrade after preflight without writin
     try std.testing.expectEqual(Version.current, try compatibility(db_path, 1000));
     var other: sqlite.Db = .{};
     try other.open(db_path, 1000);
-    try other.exec("UPDATE meta SET value='2' WHERE key='rule_version'");
+    try other.exec(std.fmt.comptimePrint("UPDATE meta SET value='{d}' WHERE key='rule_version'", .{rule_version + 1}));
     other.close();
     const before = try Io.Dir.cwd().readFileAlloc(io, db_path, a, .limited(16 * 1024 * 1024));
     var writer: sqlite.Db = .{};
