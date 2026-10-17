@@ -118,7 +118,9 @@ pub fn reconcileWindow(prev: ?Reading, incoming: ?Reading, now: i64) ?Reading {
     else
         old;
     if (delta < 0) return old;
-    return if (current.pct > 0) current else old;
+    // An idle 0% reset floats with the clock, so it waits for usage; a used
+    // window that drops to 0% with a later reset was reset early.
+    return if (current.pct > 0 or old.pct > 0) current else old;
 }
 
 /// Both readings name the same running window: neither expired, resets within
@@ -219,6 +221,9 @@ test "reconcileWindow waits for usage in a later window" {
     try std.testing.expectEqualDeep(@as(?Reading, later), reconcileWindow(used, later, 1000));
     const early: Reading = .{ .pct = 3, .reset = 2300 };
     try std.testing.expectEqualDeep(@as(?Reading, early), reconcileWindow(idle, early, 1000));
+    const refilled: Reading = .{ .pct = 0, .reset = 2300 };
+    try std.testing.expectEqualDeep(@as(?Reading, refilled), reconcileWindow(used, refilled, 1000));
+    try std.testing.expectEqualDeep(@as(?Reading, refilled), reconcileWindow(refilled, .{ .pct = 0, .reset = 2400 }, 1000));
 }
 
 test "reconcileWindow uses wide reset arithmetic for damaged state" {

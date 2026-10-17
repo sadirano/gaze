@@ -6,7 +6,7 @@ const sqlite = @import("sqlite.zig");
 const report = @import("quota_report.zig");
 const quota = @import("quota.zig");
 
-pub const rule_version: i64 = 2;
+pub const rule_version: i64 = 3;
 pub const schema_version: i64 = 1;
 const max_line = 4096;
 const chunk_size = 64 * 1024;
