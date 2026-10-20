@@ -88,8 +88,8 @@ Left to right, each one absent when its data is missing or zero:
 - **`> model`** - the display name Claude Code sends.
 - **`branch clean|*dirty`** - see below.
 - **`🦉n`** - opt-in (`--hoot` or `GAZE_HOOT=1`): the unseen count reported by
-  `hoot count`, for anyone running the hoot notifier. Hidden when the count is
-  zero or hoot is not on PATH.
+  `hoot count`. hoot is the author's notifier and is not published yet; without
+  it on PATH the segment simply stays hidden, as it does when the count is zero.
 - **`5h% / 7d%`** - the allowance windows the payload carries, as percentage
   used, with time until reset, red past 80%. Claude Code sends those two;
   Antigravity sends its own buckets and they render the same way. All of them
@@ -102,7 +102,11 @@ Left to right, each one absent when its data is missing or zero:
 - **`Ag33% X98%`** - how much the OTHER tools have USED, one letter each, so
   free quota elsewhere is a glance rather than a question. See below.
 - **`#n%`** - context window used.
-- **`@n`** - cached context tokens (`cache_read + cache_creation`), k/M suffixed.
+- **`@n`** - cached context tokens (`cache_read + cache_creation`), k/M suffixed,
+  followed by the prompt cache's time to expiry (`1h0m`) when the payload reports
+  caching: yellow under 20% of its lifetime, red under 5%, and `cold` once
+  expired. With the hoot badge on, gaze sends one hoot when the cache has
+  `--cache-warn` minutes left.
 - **`$n`** - session cost, hidden below half a cent so a fresh session shows
   nothing rather than a stuck `$0.00`.
 - **`+n/-n`** - lines added and removed this session.
@@ -141,6 +145,8 @@ is a single short file, so it is always current and effectively free.
 --hoot                  show the hoot unseen count (off by default)
 --hoot-ttl <seconds>    how often to re-check hoot     (default 10; 0 = every render)
 --no-hoot               never check hoot, even with GAZE_HOOT=1
+--cache-warn <minutes>  with hoot on, hoot once when the prompt cache has
+                        this long left (default 10; 0 = never)
 --no-quota-log          write no quota log at all, including Codex's
 --source <name>         file quota samples under this tool's name instead of
                         the one inferred from the payload
@@ -154,8 +160,8 @@ is a single short file, so it is always current and effectively free.
 -h, --help
 ```
 
-`GAZE_DIRTY_TTL`, `GAZE_HOOT_TTL`, `GAZE_CODEX_TTL`, `GAZE_PACE_TTL` and
-`GAZE_SOURCE` set the same intervals and name; `GAZE_HOOT=1` turns the hoot
+`GAZE_DIRTY_TTL`, `GAZE_HOOT_TTL`, `GAZE_CODEX_TTL`, `GAZE_PACE_TTL`,
+`GAZE_CACHE_WARN` and `GAZE_SOURCE` set the same intervals and name; `GAZE_HOOT=1` turns the hoot
 badge on and `GAZE_PEER_PACE=1` the peer pace glyphs; flags win. Both `--dirty-ttl 5` and `--dirty-ttl=5` are accepted, the
 latter because it reads better inside a `settings.json` command string.
 
@@ -165,6 +171,15 @@ leaving it cached, which is the point of the cache.
 ## The quota log
 
 Run `gaze quota` for a read-only pace report (`--brief` and `--json` are available).
+
+Two settings shape pace, both in the report and in the status line's glyphs:
+
+- `QUOTA_ACTIVE_HOURS=<n>` - hours a day you could spend quota (1-24, default
+  24; `gaze quota --hours` overrides it for one report). The busiest `n` hours
+  of the activity profile learned from the log count as available, which
+  decides whether the rest of the week can still be spent (weekly `--`).
+- `QUOTA_PLAN_<TOOL>=<days>d:<pct>` - a weekly target: reach `pct`% by day
+  `days`, then pace the rest to the reset (e.g. `QUOTA_PLAN_CODEX=4.5d:90`).
 
 An allowance that does not roll over makes pace matter as much as level - and the
 payload only ever carries the level. Each render therefore appends its sample to
@@ -221,6 +236,10 @@ out of anything you publish.
 this shape. The first write after the upgrade renames it to `quota-v1.log`
 (never over an existing one) and deletes the old `quota.state`; the per-source
 files start fresh.
+
+**Upgrading:** the default directory used to be `%LOCALAPPDATA%\gaze`. gaze
+does not move it for you: move its contents to `%APPDATA%\sadirano\gaze` (or
+point `GAZE_QUOTA_DIR` at the old one) to keep the history.
 
 ## Querying quota history
 

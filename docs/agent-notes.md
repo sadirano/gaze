@@ -50,6 +50,11 @@ If you need a new segment that requires spawning something, put it behind
 | `src/peers.zig` | the other sources' levels, read from their logs |
 | `src/pace.zig` | the pace glyphs: activity profile, schedule and capacity. Cached inputs |
 | `src/quota_report.zig` | `gaze quota`, plus the log parser and ratio learner pace reuses |
+| `src/db.zig` | gaze-db's rebuildable SQLite index of the quota logs (the logs stay the authority) |
+| `src/db_main.zig` | the `gaze-db` executable: `sync`, `rows`, `query`, `rebuild` |
+| `src/sqlite.zig` | the thin SQLite binding gaze-db uses; gaze.exe never links it |
+| `src/db_e2e.zig`, `src/codex_e2e.zig` | end-to-end CLI tests against an isolated log directory |
+| `src/test_codex_server.zig` | local app-server fixture for the Codex tests; never contacts Codex |
 
 ## Build and test
 
