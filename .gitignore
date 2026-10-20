@@ -1,4 +1,5 @@
 zig-out/
 .zig-cache/
+zig-pkg/
 # Private drop for agent handoffs; never published.
 .nix/shared/
