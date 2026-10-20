@@ -3,7 +3,7 @@
   quota_mark.py set [--tool claude]   record a marker at the latest sample
   quota_mark.py [--tool claude]       report everything logged since the marker
 
-Reads quota-<tool>.log from GAZE_QUOTA_DIR (default %LOCALAPPDATA%/gaze) and
+Reads quota-<tool>.log from GAZE_QUOTA_DIR (default %APPDATA%/sadirano/gaze) and
 keeps the marker beside it as quota-mark-<tool>.tsv. Works for any tool whose
 log has 5h= and 7d= fields (claude, codex).
 
@@ -21,7 +21,12 @@ BIN = 240  # reset stamps jitter by seconds; the same window is within this
 
 
 def state_dir():
-    return os.environ.get("GAZE_QUOTA_DIR") or os.path.join(os.environ["LOCALAPPDATA"], "gaze")
+    if os.environ.get("GAZE_QUOTA_DIR"):
+        return os.environ["GAZE_QUOTA_DIR"]
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        return os.path.join(os.environ["APPDATA"], "sadirano", "gaze")
+    base = os.environ.get("XDG_STATE_HOME") or os.environ.get("HOME") or "."
+    return os.path.join(base, "gaze")
 
 
 def samples(log, since=0):

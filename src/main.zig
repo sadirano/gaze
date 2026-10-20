@@ -84,7 +84,7 @@ const usage =
     \\request. `gaze codex-quota` refreshes it for real.
     \\
     \\The quota percentages are also appended to <GAZE_QUOTA_DIR, or
-    \\%LOCALAPPDATA%\gaze>\quota-<source>.log, so that pace can be computed from
+    \\%APPDATA%\sadirano\gaze>\quota-<source>.log, so that pace can be computed from
     \\them: a line whenever a level or reset moves, and one every five minutes
     \\while nothing moves, for as long as the line keeps redrawing. Nothing rotates
     \\or trims the log; --no-quota-log stops every write to it.
@@ -443,7 +443,7 @@ fn render(
     var win_buf: [quota_mod.max_windows]quota_mod.Window = undefined;
     const q = collectQuota(root, &win_buf, now);
     const source = cfg.source orelse q.source;
-    const quota_dir = quotaDir(arena, env);
+    const quota_dir = quota_mod.stateDir(arena, env) catch ".";
     var glyphs: [quota_mod.max_windows]?pace.Glyph = @splat(null);
     if (cfg.pace) paceGlyphs(arena, io, quota_dir, tmpDir(env), env, source, q.windows, cfg.pace_ttl_s, pace.hoursFrom(env.get("QUOTA_ACTIVE_HOURS")), now, &glyphs);
     // One segment per allowance, labelled when there is more than one to tell
@@ -935,16 +935,6 @@ fn dumpPayload(io: Io, env: *std.process.Environ.Map, raw: []const u8) void {
     const path = env.get("GAZE_DUMP_PAYLOAD") orelse return;
     if (path.len == 0) return;
     Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = raw }) catch {};
-}
-
-/// Where the quota log lives. Unlike the caches in `tmpDir`, this is history
-/// that has to survive a temp sweep, so it goes in the user's local state
-/// directory rather than in TEMP. GAZE_QUOTA_DIR overrides it, which is also how the tests keep
-/// off the real one.
-fn quotaDir(arena: std.mem.Allocator, env: *std.process.Environ.Map) []const u8 {
-    if (env.get("GAZE_QUOTA_DIR")) |d| return d;
-    const base = env.get("LOCALAPPDATA") orelse env.get("XDG_STATE_HOME") orelse env.get("HOME") orelse return ".";
-    return std.fmt.allocPrint(arena, "{s}{c}gaze", .{ base, std.fs.path.sep }) catch ".";
 }
 
 /// A payload number rounded to an integer, or null when it is missing, not

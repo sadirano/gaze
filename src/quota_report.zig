@@ -330,12 +330,6 @@ fn measureWeekly(rows: Rows, spec: WeeklySpec, now: i64, offset: i64) Bucket {
     } };
 }
 
-pub fn envDir(a: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
-    if (env.get("GAZE_QUOTA_DIR")) |d| if (d.len > 0) return d;
-    const base = env.get("LOCALAPPDATA") orelse env.get("XDG_STATE_HOME") orelse env.get("HOME") orelse return ".";
-    return std.fs.path.join(a, &.{ base, "gaze" });
-}
-
 fn outputJson(a: Allocator, io: Io, now: i64, hours: f64, buckets: [bucket_count]Bucket) !void {
     const out = Io.File.stdout();
     const head = try std.fmt.allocPrint(a, "{{\n  \"now\": {d},\n  \"active_hours\": {d},\n  \"buckets\": [\n", .{ now, hours });
@@ -552,7 +546,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     }
     const now = if (env.get("GAZE_QUOTA_NOW")) |raw| std.fmt.parseInt(i64, raw, 10) catch cache.nowSeconds(io) else cache.nowSeconds(io);
     const offset = localOffset();
-    const base = try envDir(a, env);
+    const base = try quota.stateDir(a, env);
     const claude = try readLog(a, io, base, "claude");
     const codex = try readLog(a, io, base, "codex");
     const agy = try readLog(a, io, base, "agy");

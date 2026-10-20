@@ -168,7 +168,7 @@ Run `gaze quota` for a read-only pace report (`--brief` and `--json` are availab
 
 An allowance that does not roll over makes pace matter as much as level - and the
 payload only ever carries the level. Each render therefore appends its sample to
-`%LOCALAPPDATA%\gaze\quota-<source>.log` (`GAZE_QUOTA_DIR` overrides the
+`%APPDATA%\sadirano\gaze\quota-<source>.log` (`GAZE_QUOTA_DIR` overrides the
 directory).
 
 `<source>` is the tool that sent the payload, so two tools sharing one gaze never

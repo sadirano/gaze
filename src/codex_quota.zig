@@ -108,9 +108,7 @@ fn collect(a: Allocator, io: Io, env: *const std.process.Environ.Map, opts: Opti
     const parsed = try std.json.parseFromSlice(Value, a, json, .{});
     defer parsed.deinit();
     const windows = try normalize(a, parsed.value);
-    const base = env.get("LOCALAPPDATA") orelse env.get("XDG_STATE_HOME") orelse env.get("HOME");
-    const directory = opts.directory orelse env.get("GAZE_QUOTA_DIR") orelse
-        if (base) |b| try std.fs.path.join(a, &.{ b, "gaze" }) else ".";
+    const directory = opts.directory orelse try quota.stateDir(a, env);
     const sample: quota.Sample = .{ .source = "codex", .now = cache.nowSeconds(io), .windows = windows };
     try record(a, io, directory, sample);
 }

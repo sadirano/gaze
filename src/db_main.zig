@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const db = @import("db.zig");
 const report = @import("quota_report.zig");
+const quota = @import("quota.zig");
 const cache = @import("cache.zig");
 
 const usage = "usage: gaze-db sync|rebuild|rows <source> [--since TS] [--until TS] [--stale]|query <SQL> [--stale]\n";
@@ -47,7 +48,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, key, "--since")) since = value else until = value;
         } else fail(io, 1, usage);
     }
-    const dir = try report.envDir(a, init.environ_map);
+    const dir = try quota.stateDir(a, init.environ_map);
     const raw_wait = init.environ_map.get("GAZE_DB_WAIT_MS") orelse "10000";
     const wait_ms = std.fmt.parseInt(c_int, raw_wait, 10) catch fail(io, 1, "GAZE_DB_WAIT_MS must be a nonnegative integer");
     if (wait_ms < 0) fail(io, 1, "GAZE_DB_WAIT_MS must be a nonnegative integer");

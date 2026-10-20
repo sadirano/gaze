@@ -32,6 +32,19 @@
 const std = @import("std");
 const Io = std.Io;
 
+/// Where the quota logs live: GAZE_QUOTA_DIR, else `%APPDATA%\sadirano\gaze` on
+/// Windows, else `$XDG_STATE_HOME/gaze` or `$HOME/gaze`. Unlike the caches in
+/// TEMP this is history that has to survive a temp sweep. The override is also
+/// how the tests keep off the real one.
+pub fn stateDir(a: std.mem.Allocator, env: *const std.process.Environ.Map) ![]const u8 {
+    if (env.get("GAZE_QUOTA_DIR")) |d| if (d.len > 0) return d;
+    if (@import("builtin").os.tag == .windows) {
+        if (env.get("APPDATA")) |base| return std.fs.path.join(a, &.{ base, "sadirano", "gaze" });
+    }
+    const base = env.get("XDG_STATE_HOME") orelse env.get("HOME") orelse return ".";
+    return std.fs.path.join(a, &.{ base, "gaze" });
+}
+
 /// A percentage or timestamp that the payload did not carry. Absent windows are
 /// dropped from the line entirely rather than written as -1: with named fields,
 /// the absence of the name is already the signal, and a reader never has to
