@@ -37,12 +37,19 @@ const Io = std.Io;
 /// TEMP this is history that has to survive a temp sweep. The override is also
 /// how the tests keep off the real one.
 pub fn stateDir(a: std.mem.Allocator, env: *const std.process.Environ.Map) ![]const u8 {
-    if (env.get("GAZE_QUOTA_DIR")) |d| if (d.len > 0) return d;
+    if (envSet(env, "GAZE_QUOTA_DIR")) |d| return d;
     if (@import("builtin").os.tag == .windows) {
-        if (env.get("APPDATA")) |base| return std.fs.path.join(a, &.{ base, "sadirano", "gaze" });
+        if (envSet(env, "APPDATA")) |base| return std.fs.path.join(a, &.{ base, "sadirano", "gaze" });
     }
-    const base = env.get("XDG_STATE_HOME") orelse env.get("HOME") orelse return ".";
+    const base = envSet(env, "XDG_STATE_HOME") orelse envSet(env, "HOME") orelse return ".";
     return std.fs.path.join(a, &.{ base, "gaze" });
+}
+
+/// An empty variable counts as unset: joined onto a path it would silently
+/// turn the state directory relative to wherever the process happens to run.
+fn envSet(env: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
+    const v = env.get(key) orelse return null;
+    return if (v.len > 0) v else null;
 }
 
 /// A percentage or timestamp that the payload did not carry. Absent windows are
