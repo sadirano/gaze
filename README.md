@@ -25,6 +25,17 @@ or `$HOME/gaze`.
 
 ## Install
 
+1. **Get the binary.** Download `gaze-vX.Y.Z-windows-amd64.zip` from
+   [Releases](https://github.com/sadirano/gaze/releases) and unzip `gaze.exe`
+   (and `gaze-db.exe`, if you want the query index) into a directory on your
+   PATH. Or build it, below.
+2. **Point your tool at it**, below.
+3. **Check it:** `gaze --version` prints the version, and the line appears on the
+   tool's next redraw. Run in a terminal with nothing piped in, `gaze` prints its
+   help, setup included, rather than waiting for input.
+
+### Building from source
+
 You need [Zig 0.17](https://ziglang.org/download/).
 
 ```
@@ -32,9 +43,13 @@ zig build -Doptimize=ReleaseFast
 ```
 
 ReleaseFast is not a preference: process start time is the whole point, and a
-Debug build gives most of it back. The binary lands in `zig-out/bin/` (`gaze.exe`
-on Windows). Copy it to a directory on your PATH, then point Claude Code at it in
-`~/.claude/settings.json`:
+Debug build gives most of it back. The binaries land in `zig-out/bin/`
+(`gaze.exe` on Windows). They target a baseline CPU, so a copy runs on other
+machines; `-Dcpu=native` trades that for the build machine's instructions.
+
+### Claude Code
+
+Add a `statusLine` entry to `~/.claude/settings.json`:
 
 ```json
 {
@@ -62,6 +77,31 @@ so a JSON `"C:\\path\\to.exe"` arrives as `C:\path\to.exe`, the backslashes are
 read as escape characters, and you get `C:pathto.exe: command not found` - which
 looks like gaze failing rather than a bad path. Forward slashes work in both
 POSIX shells and PowerShell, and Windows accepts them for execution.
+
+Flags go in the same string, e.g. `"command": "gaze --peer-pace"`.
+
+### Antigravity
+
+The same block goes in `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "gaze"
+  }
+}
+```
+
+gaze tells the two apart from the payload, so one binary serves both, each
+logging quota under its own name.
+
+### Codex
+
+Nothing to set up. Codex has no status line hook, so gaze reads its limits from
+the session transcripts Codex already writes (see
+[Codex, which is nobody's status line](#codex-which-is-nobodys-status-line));
+they show up as the `X` peer once Codex has run.
 
 ### With nix
 

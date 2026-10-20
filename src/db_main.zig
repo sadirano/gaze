@@ -5,7 +5,9 @@ const report = @import("quota_report.zig");
 const quota = @import("quota.zig");
 const cache = @import("cache.zig");
 
-const usage = "usage: gaze-db sync|rebuild|rows <source> [--since TS] [--until TS] [--stale]|query <SQL> [--stale]\n";
+const build_options = @import("build_options");
+
+const usage = "usage: gaze-db sync|rebuild|rows <source> [--since TS] [--until TS] [--stale]|query <SQL> [--stale]|--version\n";
 const stdout = db.stdout;
 
 fn fail(io: Io, code: u8, reason: []const u8) noreturn {
@@ -26,6 +28,10 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(a);
     if (args.len < 2) fail(io, 1, usage);
     const command = args[1];
+    if (std.mem.eql(u8, command, "--version") or std.mem.eql(u8, command, "-V")) {
+        Io.File.stdout().writeStreamingAll(io, "gaze-db " ++ build_options.version ++ "\n") catch {};
+        return;
+    }
     const is_sync = std.mem.eql(u8, command, "sync");
     const is_rebuild = std.mem.eql(u8, command, "rebuild");
     const is_rows = std.mem.eql(u8, command, "rows");

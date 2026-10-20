@@ -4,12 +4,16 @@ pub fn build(b: *std.Build) void {
     // Baseline, not the build machine's CPU: a shared binary must run elsewhere.
     const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .baseline } });
     const optimize = b.standardOptimizeOption(.{});
+    // build.zig.zon is the one place the version lives; --version reads it from here.
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
+    exe_mod.addOptions("build_options", options);
 
     const exe = b.addExecutable(.{ .name = "gaze", .root_module = exe_mod });
     b.installArtifact(exe);
@@ -32,6 +36,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    db_mod.addOptions("build_options", options);
     const translated = b.addTranslateC(.{
         .root_source_file = sqlite.path("sqlite3.h"),
         .target = target,

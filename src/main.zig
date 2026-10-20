@@ -24,12 +24,22 @@ const quota_report = @import("quota_report.zig");
 const codex_peek = @import("codex_peek.zig");
 const peers_mod = @import("peers.zig");
 const pace = @import("pace.zig");
+const build_options = @import("build_options");
 
 const usage =
     \\gaze - Claude Code status line
     \\
     \\Reads the status line JSON on stdin, writes one rendered line on stdout.
     \\Run `gaze quota` for the read-only quota pace report.
+    \\
+    \\Setup: put gaze on PATH, then add this to ~/.claude/settings.json (Claude
+    \\Code) or ~/.gemini/antigravity-cli/settings.json (Antigravity), with any
+    \\flags below appended to the command:
+    \\
+    \\  "statusLine": { "type": "command", "command": "gaze" }
+    \\
+    \\A full path must use forward slashes. Run in a terminal with no input
+    \\piped in, gaze prints this text instead of waiting for a payload.
     \\
     \\  --dirty-ttl <seconds>  how often to re-check git for uncommitted changes
     \\                         (default 10; 0 re-checks on every render)
@@ -53,6 +63,7 @@ const usage =
     \\  --pace-ttl <seconds>   how often to re-learn pace inputs from the log
     \\                         (default 600; 0 re-learns on every render)
     \\  --no-pace              drop the pace glyph after each quota level
+    \\  -V, --version          print the version
     \\  -h, --help             this text
     \\
     \\GAZE_DIRTY_TTL, GAZE_HOOT_TTL, GAZE_CODEX_TTL, GAZE_PACE_TTL, GAZE_CACHE_WARN
@@ -169,11 +180,21 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "quota")) {
         return quota_report.run(init, args[2..]);
     }
+    if (args.len > 1 and (std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "-V"))) {
+        try out.writeAll("gaze " ++ build_options.version ++ "\n");
+        return;
+    }
     const cfg = parseArgs(arena, args[1..], init.environ_map) catch {
         try out.writeAll(usage);
         return;
     };
     if (cfg == null) {
+        try out.writeAll(usage);
+        return;
+    }
+    // Someone trying gaze by hand, not a status line host: explain instead of
+    // blocking on a payload that will never come.
+    if (Io.File.stdin().isTty(io) catch false) {
         try out.writeAll(usage);
         return;
     }
