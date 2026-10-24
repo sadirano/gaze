@@ -4,7 +4,7 @@
 -- window the sample does not carry reads as "--" rather than as zero.
 
 local fs = filecore
-local tmp = ((os.getenv("TEMP") or "."):gsub("\\", "/")) .. ("/han-quota-test-%d-%d"):format(os.time(), math.random(1, 1e6))
+local tmp = testdir .. ("/han-quota-test-%d-%d"):format(os.time(), math.random(1, 1e6))
 assert(fs.mkdir(tmp), "could not make " .. tmp)
 
 local T = { texts = {}, now = 1789925852 }
