@@ -122,50 +122,57 @@ pub fn parse(tail: []const u8, now: i64) ?Level {
     var fields = std.mem.splitScalar(u8, trimmed[begin..], '\t');
 
     const ts = std.fmt.parseInt(i64, fields.next() orelse return null, 10) catch return null;
+    var observed_at = ts;
 
-    // Fullest window within an allowance, emptiest allowance across them.
-    var group: []const u8 = "";
-    var group_pct: ?i64 = null;
-    var open: ?i64 = null;
-    var open_group: []const u8 = "";
+    // Group across the whole record: reconciliation can append a carried
+    // window after fields from a different allowance.
+    const Allowance = struct { group: []const u8, pct: ?i64 = null, invalid: bool = false };
+    var allowances: [quota.max_windows]Allowance = undefined;
     var groups: usize = 0;
 
     while (fields.next()) |f| {
-        const eq = std.mem.indexOfScalar(u8, f, '=') orelse continue;
+        if (std.mem.startsWith(u8, f, "!obs=")) {
+            observed_at = std.fmt.parseInt(i64, f[5..], 10) catch return null;
+            if (observed_at > ts) return null;
+            continue;
+        }
+        const eq = std.mem.indexOfScalar(u8, f, '=') orelse return null;
+        if (eq == 0) return null;
+        const g = quota.groupOf(f[0..eq]);
+        var index: usize = 0;
+        while (index < groups and !std.mem.eql(u8, allowances[index].group, g)) : (index += 1) {}
+        if (index == groups) {
+            if (groups == allowances.len) return null;
+            allowances[groups] = .{ .group = g };
+            groups += 1;
+        }
         const rest = f[eq + 1 ..];
         const at = std.mem.indexOfScalar(u8, rest, '@');
-        var pct = std.fmt.parseInt(i64, rest[0 .. at orelse rest.len], 10) catch continue;
-        if (pct < 0 or pct > 100) continue;
+        var pct = std.fmt.parseInt(i64, rest[0 .. at orelse rest.len], 10) catch { allowances[index].invalid = true; continue; };
+        if (pct < 0 or pct > 100) { allowances[index].invalid = true; continue; }
 
         // A window whose reset has passed is empty again, whatever it said when
         // it was written. No request needed to know that.
         if (at) |a| {
-            const reset = std.fmt.parseInt(i64, rest[a + 1 ..], 10) catch quota.absent;
-            if (reset != quota.absent and now > reset) pct = 0;
+            const reset = std.fmt.parseInt(i64, rest[a + 1 ..], 10) catch { allowances[index].invalid = true; continue; };
+            if (now > reset) pct = 0;
         }
-
-        const g = quota.groupOf(f[0..eq]);
-        if (group_pct != null and !std.mem.eql(u8, g, group)) {
-            if (open == null or group_pct.? < open.?) {
-                open = group_pct;
-                open_group = group;
-            }
-            groups += 1;
-            group_pct = null;
-        }
-        group = g;
-        if (group_pct == null or pct > group_pct.?) group_pct = pct;
+        if (allowances[index].pct == null or pct > allowances[index].pct.?) allowances[index].pct = pct;
     }
-    if (group_pct) |last| {
-        if (open == null or last < open.?) {
-            open = last;
-            open_group = group;
+    // Fullest window within an allowance, emptiest valid allowance across them.
+    var open: ?i64 = null;
+    var open_group: []const u8 = "";
+    for (allowances[0..groups]) |allowance| {
+        if (allowance.invalid) continue;
+        const pct = allowance.pct orelse continue;
+        if (open == null or pct < open.?) {
+            open = pct;
+            open_group = allowance.group;
         }
-        groups += 1;
     }
 
     const pct = open orelse return null;
-    const age = now - ts;
+    const age = std.math.sub(i64, now, observed_at) catch return null;
     return .{
         .pct = pct,
         .stale = age < 0 or age > stale_after_s,
@@ -226,6 +233,70 @@ test "parse marks an old sample stale" {
     try std.testing.expect(!parse("1000\t5h=40\n", 1000 + stale_after_s).?.stale);
     // A clock that moved backwards is not a fresh sample either.
     try std.testing.expect(parse("2000\t5h=40\n", 1000).?.stale);
+}
+
+test "parse rejects an overflowing timestamp age" {
+    try std.testing.expect(parse("-9223372036854775808\t5h=40\n", 1) == null);
+}
+
+test "parse omits an allowance with a malformed binding window" {
+    try std.testing.expect(parse("1000\t5h=bad@9000\t7d=10@9000\n", 1100) == null);
+    const other = parse("1000\t3p-5h=bad@9000\t3p-weekly=10@9000\tgemini-5h=20@9000\n", 1100).?;
+    try std.testing.expectEqual(@as(i64, 20), other.pct);
+    try std.testing.expectEqualStrings("gemini", other.group);
+    try std.testing.expect(parse("1000\t5h=40@bad\t7d=10@9000\n", 1100) == null);
+    try std.testing.expect(parse("1000\t5h-broken\t7d=10@9000\n", 1100) == null);
+}
+
+test "parse invalidates an allowance across interleaved fields" {
+    const l = parse("1000\t3p-5h=10@9000\tgemini-5h=80@9000\t3p-weekly=bad@9000\n", 1100).?;
+    try std.testing.expectEqual(@as(i64, 80), l.pct);
+    try std.testing.expectEqualStrings("gemini", l.group);
+}
+
+test "parse uses the oldest carried observation for staleness" {
+    const l = parse("4000\t5h=90@9000\t7d=11@99999\t!obs=1000\n", 4000).?;
+    try std.testing.expectEqual(@as(i64, 90), l.pct);
+    try std.testing.expect(l.stale);
+}
+
+test "read marks a carried binding window stale after another window advances" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    const first = [_]quota.Window{
+        .{ .name = "5h", .pct = 90, .reset = 9000 },
+        .{ .name = "7d", .pct = 10, .reset = 99999 },
+    };
+    const later = [_]quota.Window{.{ .name = "7d", .pct = 11, .reset = 99999 }};
+    quota.record(a, io, dir, .{ .now = 1000, .source = "claude", .windows = &first }, 300);
+    quota.record(a, io, dir, .{ .now = 4000, .source = "claude", .windows = &later }, 300);
+    const level = read(a, io, dir, "claude", 4000).?;
+    try std.testing.expectEqual(@as(i64, 90), level.pct);
+    try std.testing.expect(level.stale);
+}
+
+test "read keeps an unchanged usage fresh across reset jitter" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    const first = [_]quota.Window{.{ .name = "3p-5h", .pct = 40, .reset = 9000 }};
+    const refreshed = [_]quota.Window{.{ .name = "3p-5h", .pct = 40, .reset = 9001 }};
+    quota.record(a, io, dir, .{ .now = 1000, .source = "agy", .windows = &first }, 300);
+    quota.record(a, io, dir, .{ .now = 4000, .source = "agy", .windows = &refreshed }, 300);
+    const level = read(a, io, dir, "agy", 4000).?;
+    try std.testing.expectEqual(@as(i64, 40), level.pct);
+    try std.testing.expect(!level.stale);
 }
 
 test "parse ignores a window with no usable percentage" {

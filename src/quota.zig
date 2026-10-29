@@ -47,7 +47,7 @@ pub fn stateDir(a: std.mem.Allocator, env: *const std.process.Environ.Map) ![]co
 
 /// An empty variable counts as unset: joined onto a path it would silently
 /// turn the state directory relative to wherever the process happens to run.
-fn envSet(env: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
+pub fn envSet(env: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
     const v = env.get(key) orelse return null;
     return if (v.len > 0) v else null;
 }
@@ -77,10 +77,14 @@ pub const Window = struct {
     pct: i64,
     /// Unix seconds at which this window resets, or `absent`.
     reset: i64 = absent,
+    /// The timestamp of the reading retained by reconciliation.
+    observed_at: i64 = absent,
 };
 
 pub const Sample = struct {
     now: i64,
+    /// Conservative oldest observation when a prior reading is carried.
+    observed_at: i64 = absent,
     /// Which tool this came from: the log file is named after it.
     source: []const u8,
     windows: []const Window,
@@ -98,6 +102,8 @@ pub const Sample = struct {
 ///
 /// The `@<reset>` half is omitted when the payload did not say, so a field is
 /// either `name=pct` or `name=pct@reset` and never carries a filler value.
+/// `!obs=<unix seconds>` records the oldest carried observation when needed;
+/// `!` cannot occur in a sanitized window name.
 pub fn formatLine(buf: []u8, s: Sample) ![]const u8 {
     var n: usize = (try std.fmt.bufPrint(buf, "{d}", .{s.now})).len;
     for (s.windows, 0..) |w, i| {
@@ -108,6 +114,11 @@ pub fn formatLine(buf: []u8, s: Sample) ![]const u8 {
         n += (try writeName(buf[n..], w.name)).len;
         n += (try std.fmt.bufPrint(buf[n..], "={d}", .{w.pct})).len;
         if (w.reset != absent) n += (try std.fmt.bufPrint(buf[n..], "@{d}", .{w.reset})).len;
+    }
+    if (s.observed_at != absent and s.observed_at < s.now) {
+        buf[n] = '\t';
+        n += 1;
+        n += (try std.fmt.bufPrint(buf[n..], "!obs={d}", .{s.observed_at})).len;
     }
     if (n + 1 > buf.len) return error.NoSpaceLeft;
     buf[n] = '\n';
@@ -298,7 +309,12 @@ fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) S
             new_count += 1;
         }
         if (n >= max_windows) break;
-        out[n] = .{ .name = w.name, .pct = next.pct, .reset = next.reset };
+        // Reset countdown jitter can preserve the old reset while confirming
+        // the current usage. Only a missing or rejected reading keeps its age.
+        const carried = if (old) |p| next.pct == p.pct and next.reset == p.reset and
+            !(w.pct == next.pct and (w.reset == next.reset or sameRunning(reading(p), reading(w), s.now) != null)) else false;
+        out[n] = .{ .name = w.name, .pct = next.pct, .reset = next.reset,
+            .observed_at = if (carried) old.?.observed_at else s.now };
         n += 1;
     }
     for (prev, 0..) |w, i| {
@@ -309,6 +325,10 @@ fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) S
     }
     var result = s;
     result.windows = out[0..n];
+    for (result.windows) |w| {
+        if (w.observed_at < result.now and (result.observed_at == absent or w.observed_at < result.observed_at))
+            result.observed_at = w.observed_at;
+    }
     return result;
 }
 
@@ -316,12 +336,18 @@ fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) S
 fn parseState(state: ?[]const u8, out: *[max_windows]Window) ?[]const Window {
     const content = state orelse return null;
     const tab = std.mem.indexOfScalar(u8, content, '\t') orelse return null;
-    _ = std.fmt.parseInt(i64, std.mem.trim(u8, content[0..tab], " \r\n"), 10) catch return null;
+    const ts = std.fmt.parseInt(i64, std.mem.trim(u8, content[0..tab], " \r\n"), 10) catch return null;
     const key = std.mem.trim(u8, content[tab + 1 ..], " \t\r\n");
     if (key.len == 0) return null;
     var fields = std.mem.tokenizeScalar(u8, key, ' ');
     var n: usize = 0;
+    var observed_at = ts;
     while (fields.next()) |field| {
+        if (std.mem.startsWith(u8, field, "!obs=")) {
+            observed_at = std.fmt.parseInt(i64, field[5..], 10) catch return null;
+            if (observed_at > ts) return null;
+            continue;
+        }
         if (n >= max_windows) return null;
         const eq = std.mem.indexOfScalar(u8, field, '=') orelse return null;
         if (eq == 0 or eq > max_name_len) return null;
@@ -335,6 +361,9 @@ fn parseState(state: ?[]const u8, out: *[max_windows]Window) ?[]const Window {
         out[n] = .{ .name = field[0..eq], .pct = pct, .reset = reset };
         n += 1;
     }
+    // State stores one conservative timestamp; fresh incoming windows recover
+    // their own age on the next reconciliation.
+    for (out[0..n]) |*w| w.observed_at = observed_at;
     return out[0..n];
 }
 
@@ -357,6 +386,10 @@ pub fn stateKey(buf: []u8, s: Sample) ![]const u8 {
         n += (try writeName(buf[n..], w.name)).len;
         n += (try std.fmt.bufPrint(buf[n..], "={d}", .{w.pct})).len;
         if (w.reset != absent) n += (try std.fmt.bufPrint(buf[n..], "@{d}", .{w.reset})).len;
+    }
+    if (s.observed_at != absent and s.observed_at < s.now) {
+        if (n > 0) { buf[n] = ' '; n += 1; }
+        n += (try std.fmt.bufPrint(buf[n..], "!obs={d}", .{s.observed_at})).len;
     }
     return buf[0..n];
 }
@@ -417,7 +450,7 @@ pub fn shouldWrite(state: ?[]const u8, now: i64, key: []const u8, min_interval_s
     // so never suppress it. A window appearing or disappearing moves the key too.
     if (!sameKey(std.mem.trim(u8, content[tab + 1 ..], " \t\r\n"), key)) return true;
 
-    const age = now - ts;
+    const age = std.math.sub(i64, now, ts) catch return true;
     // A negative age means the clock moved backwards. Write, so the log resyncs
     // rather than going quiet until the old timestamp is overtaken.
     if (age < 0) return true;
@@ -428,8 +461,8 @@ pub fn shouldWrite(state: ?[]const u8, now: i64, key: []const u8, min_interval_s
 /// resets equal to within `reset_tolerance_s`. A reset present in one key and
 /// absent from the other is a difference.
 fn sameKey(old: []const u8, new: []const u8) bool {
-    var a = std.mem.splitScalar(u8, old, ' ');
-    var b = std.mem.splitScalar(u8, new, ' ');
+    var a = std.mem.splitScalar(u8, if (std.mem.indexOf(u8, old, " !obs=")) |i| old[0..i] else old, ' ');
+    var b = std.mem.splitScalar(u8, if (std.mem.indexOf(u8, new, " !obs=")) |i| new[0..i] else new, ' ');
     while (true) {
         const x = a.next();
         const y = b.next();
@@ -653,6 +686,21 @@ test "shouldWrite suppresses unchanged percentages inside the interval" {
     try std.testing.expect(!shouldWrite("990\t5h=50 7d=10", 1000, "5h=50 7d=10", 300));
 }
 
+test "shouldWrite refreshes after an overflowing state age" {
+    try std.testing.expect(shouldWrite("-9223372036854775808\t5h=50", 1, "5h=50", 300));
+}
+
+test "reconcileSample carries an old observation into log and state" {
+    var prev_buf: [max_windows]Window = undefined;
+    var out: [max_windows]Window = undefined;
+    const incoming = [_]Window{.{ .name = "7d", .pct = 11, .reset = 99999 }};
+    const s = reconcileState(.{ .now = 4000, .source = "claude", .windows = &incoming },
+        "1000\t5h=90@9000 7d=10@99999", &prev_buf, &out);
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("4000\t7d=11@99999\t5h=90@9000\t!obs=1000\n", try formatLine(&buf, s));
+    try std.testing.expectEqualStrings("7d=11@99999 5h=90@9000 !obs=1000", try stateKey(&buf, s));
+}
+
 test "shouldWrite records a moved reset even when no percentage moved" {
     // A window that rolled over at the same level says so with a new reset; the
     // log must not keep the old one for another interval.
@@ -773,7 +821,7 @@ test "record keeps each window's highest same-window usage" {
     record(a, io, dir, .{ .now = 1000, .source = "claude", .windows = &first }, 300);
     record(a, io, dir, .{ .now = 1010, .source = "claude", .windows = &mixed }, 300);
     const log = try tmp.dir.readFileAlloc(io, "quota-claude.log", a, .limited(4096));
-    try std.testing.expectEqualStrings("1000\t5h=60@2000\t7d=35@9000\n1010\t5h=61@2000\t7d=35@9000\n", log);
+    try std.testing.expectEqualStrings("1000\t5h=60@2000\t7d=35@9000\n1010\t5h=61@2000\t7d=35@9000\t!obs=1000\n", log);
 }
 
 test "record suppresses Agy idle reset jitter and stale session usage" {
@@ -797,7 +845,7 @@ test "record suppresses Agy idle reset jitter and stale session usage" {
     try std.testing.expectEqualStrings(
         "1791529436\t3p-5h=0@1791540040\tgemini-5h=78@1791537062\n" ++
             "1791529437\t3p-5h=0@1791540040\tgemini-5h=81@1791537062\n" ++
-            "1791529439\t3p-5h=0@1791540040\tgemini-5h=82@1791537062\n",
+            "1791529439\t3p-5h=0@1791540040\tgemini-5h=82@1791537062\t!obs=1791529437\n",
         log,
     );
 }
@@ -816,7 +864,7 @@ test "record writes heartbeat for an unchanged reconciled reading" {
     record(a, io, dir, .{ .now = 1000, .source = "claude", .windows = &first }, 300);
     record(a, io, dir, .{ .now = 1300, .source = "claude", .windows = &stale }, 300);
     const log = try tmp.dir.readFileAlloc(io, "quota-claude.log", a, .limited(4096));
-    try std.testing.expectEqualStrings("1000\t5h=35@2000\n1300\t5h=35@2000\n", log);
+    try std.testing.expectEqualStrings("1000\t5h=35@2000\n1300\t5h=35@2000\t!obs=1000\n", log);
 }
 
 test "record never restores a reading past its reset" {
@@ -848,9 +896,9 @@ test "held state wins a writer race and preserves its newer percentage" {
     try std.testing.expect(shouldWrite("700\t7d=34@2000", s.now, try stateKey(&key_buf, pre), 300));
     const held = reconcileState(s, "705\t7d=36@2000", &prev_buf, &out);
     const key = try stateKey(&key_buf, held);
-    try std.testing.expectEqualStrings("7d=36@2000", key);
+    try std.testing.expectEqualStrings("7d=36@2000 !obs=705", key);
     var line_buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("1010\t7d=36@2000\n", try formatLine(&line_buf, held));
+    try std.testing.expectEqualStrings("1010\t7d=36@2000\t!obs=705\n", try formatLine(&line_buf, held));
     try std.testing.expect(shouldWrite("705\t7d=36@2000", s.now, key, 300));
 }
 

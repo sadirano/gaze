@@ -117,6 +117,7 @@ pub fn parseLine(line: []const u8) ?Row {
         const reset_raw = field[at + 1 ..];
         if (!digits(pct_raw) or !digits(reset_raw)) continue;
         const pct = std.fmt.parseInt(i64, pct_raw, 10) catch continue;
+        if (pct < 0 or pct > 100) continue;
         const reset = std.fmt.parseInt(i64, reset_raw, 10) catch continue;
         for (names, 0..) |name, i| {
             if (std.mem.eql(u8, field[0..eq], name)) row.fields[i] = .{ .pct = pct, .reset = reset };
@@ -152,7 +153,8 @@ pub fn readLogTail(a: Allocator, io: Io, base: []const u8, tool: []const u8, max
         const end = std.mem.indexOfScalar(u8, data, '\n') orelse return &.{};
         data = data[end + 1 ..];
     }
-    const rows = try parseLog(a, data);
+    const last = std.mem.lastIndexOfScalar(u8, data, '\n') orelse return &.{};
+    const rows = try parseLog(a, data[0 .. last + 1]);
     // Start without earlier context, while still expiring fields in the first row.
     var previous: [names.len]?Point = @splat(null);
     for (rows) |*row| {
@@ -592,6 +594,28 @@ test "log parsing skips junk and preserves rows with missing fields" {
     try std.testing.expectEqual(@as(i64, 3), rows[0].fields[0].?.pct);
     try std.testing.expect(rows[1].fields[0] == null);
     try std.testing.expect(rows[2].fields[0] == null);
+}
+test "parseLine rejects percentages outside 0 to 100" {
+    const row = parseLine("1000\t5h=101@9000\t7d=10@99999").?;
+    try std.testing.expect(row.fields[0] == null);
+    try std.testing.expectEqual(@as(i64, 10), row.fields[1].?.pct);
+}
+
+test "readLogTail drops an unfinished final record" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "quota-claude.log", .data = "1000\t5h=20@9000\n1100\t5h=30@9000" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    const rows = try readLogTail(a, io, dir, "claude", 4096);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqual(@as(i64, 20), rows[0].fields[0].?.pct);
+    try tmp.dir.writeFile(io, .{ .sub_path = "quota-claude.log", .data = "1100\t5h=30@9000" });
+    try std.testing.expectEqual(@as(usize, 0), (try readLogTail(a, io, dir, "claude", 4096)).len);
 }
 test "readLogTail reconciles old Claude percentage flips" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

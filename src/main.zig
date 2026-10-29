@@ -502,7 +502,7 @@ fn render(
         // the log current costs a file read rather than a request. That is a
         // quota log write, so --no-quota-log stops it too.
         if (cfg.quota_log and !std.mem.eql(u8, source, "codex")) {
-            if (env.get("USERPROFILE") orelse env.get("HOME")) |home| {
+            if (codexHome(env)) |home| {
                 codex_peek.refresh(arena, io, home, quota_dir, tmpDir(env), cfg.codex_ttl_s, now);
             }
         }
@@ -945,7 +945,11 @@ fn sessionLabel(env: *std.process.Environ.Map, cwd: []const u8) []const u8 {
 /// Where the dirty cache lives. Falls back to the current directory rather than
 /// failing, since a missing cache only costs a git call.
 fn tmpDir(env: *std.process.Environ.Map) []const u8 {
-    return env.get("TEMP") orelse env.get("TMPDIR") orelse ".";
+    return quota_mod.envSet(env, "TEMP") orelse quota_mod.envSet(env, "TMPDIR") orelse ".";
+}
+
+fn codexHome(env: *std.process.Environ.Map) ?[]const u8 {
+    return quota_mod.envSet(env, "USERPROFILE") orelse quota_mod.envSet(env, "HOME");
 }
 
 /// Write the raw payload to `GAZE_DUMP_PAYLOAD` when it is set, overwriting.
@@ -1082,6 +1086,24 @@ test "peer pace is opt-in" {
     try std.testing.expect((try parseArgs(a.allocator(), &.{"--peer-pace"}, &env)).?.peer_pace);
     try env.put("GAZE_PEER_PACE", "1");
     try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env)).?.peer_pace);
+}
+
+test "tmpDir treats an empty TEMP as unset" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(arena.allocator());
+    try env.put("TEMP", "");
+    try env.put("TMPDIR", "fallback-temp");
+    try std.testing.expectEqualStrings("fallback-temp", tmpDir(&env));
+}
+
+test "codexHome uses HOME when USERPROFILE is empty" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(arena.allocator());
+    try env.put("USERPROFILE", "");
+    try env.put("HOME", "fallback-home");
+    try std.testing.expectEqualStrings("fallback-home", codexHome(&env).?);
 }
 
 test "peerGlyph warns about a peer whose week will reset unspent" {

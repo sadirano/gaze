@@ -49,7 +49,7 @@ pub fn parse(content: []const u8, ttl_s: u32, now: i64) ?[]const u8 {
     const space = std.mem.indexOfScalar(u8, trimmed, ' ') orelse return null;
 
     const ts = std.fmt.parseInt(i64, trimmed[0..space], 10) catch return null;
-    const age = now - ts;
+    const age = std.math.sub(i64, now, ts) catch return null;
     // A negative age means the clock moved backwards; treat that as stale rather
     // than trusting a future timestamp and pinning a wrong answer indefinitely.
     if (age < 0 or age >= @as(i64, ttl_s)) return null;
@@ -81,6 +81,10 @@ test "parse treats the ttl boundary as stale" {
 
 test "parse rejects a future timestamp" {
     try std.testing.expect(parse("1000500 0", 30, 1_000_000) == null);
+}
+
+test "parse rejects an overflowing timestamp age" {
+    try std.testing.expect(parse("-9223372036854775808 1", 30, 1) == null);
 }
 
 test "parse rejects malformed content" {

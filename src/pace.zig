@@ -187,7 +187,9 @@ pub const Inputs = struct {
 /// cache's 128-byte line.
 pub fn encode(buf: []u8, in: Inputs) ![]const u8 {
     var w: Io.Writer = .fixed(buf);
-    try w.print("{d} {d} {d} ", .{ @as(i64, @intFromFloat(@round(in.ratio * 10000))), @intFromBool(in.learned), in.profile.days });
+    const scaled = @round(in.ratio * 10000);
+    if (!std.math.isFinite(scaled) or scaled <= 0 or scaled >= 0x1p63) return error.InvalidRatio;
+    try w.print("{d} {d} {d} ", .{ @as(i64, @intFromFloat(scaled)), @intFromBool(in.learned), in.profile.days });
     for (in.profile.w) |x| try w.print("{d:0>3}", .{@as(u16, @intFromFloat(@round(std.math.clamp(x, 0, 1) * 999)))});
     return w.buffered();
 }
@@ -613,4 +615,9 @@ test "inputs survive the cache round trip" {
     try tt.expectApproxEqAbs(in.profile.w[17], back.profile.w[17], 0.01);
     try tt.expect(decode("junk") == null);
     try tt.expect(decode("0 1 0 " ++ @as([72]u8, @splat('0'))) == null);
+}
+
+test "encode rejects an out of range scaled ratio" {
+    var buf: [120]u8 = undefined;
+    try std.testing.expectError(error.InvalidRatio, encode(&buf, .{ .ratio = 2e17, .learned = true, .profile = .wall }));
 }

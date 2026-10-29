@@ -6,7 +6,7 @@ const sqlite = @import("sqlite.zig");
 const report = @import("quota_report.zig");
 const quota = @import("quota.zig");
 
-pub const rule_version: i64 = 3;
+pub const rule_version: i64 = 4;
 pub const schema_version: i64 = 1;
 const max_line = 4096;
 const chunk_size = 64 * 1024;
@@ -415,8 +415,7 @@ fn testCount(a: Allocator, dir: []const u8) !i64 {
 
 fn expectReplay(a: Allocator, io: Io, dir: []const u8, complete: []const u8) !void {
     const expected = try report.readLogTail(a, io, dir, "claude", 1024 * 1024);
-    // readLogTail parses an unterminated line, so the caller only invokes this
-    // after a newline or on an empty complete prefix.
+    // Both readers use only newline-terminated records.
     _ = complete;
     var d = try openReader(a, dir, 1000);
     defer d.close();
