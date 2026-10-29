@@ -624,15 +624,17 @@ fn collectQuota(root: std.json.Value, buf: []quota_mod.Window, now: i64) Quota {
     const h5 = numAt(root, &.{ "rate_limits", "five_hour", "used_percentage" });
     const d7 = numAt(root, &.{ "rate_limits", "seven_day", "used_percentage" });
     if (h5 != null or d7 != null) {
+        const h5_reset = resetOr(numAt(root, &.{ "rate_limits", "five_hour", "resets_at" }));
+        const d7_reset = resetOr(numAt(root, &.{ "rate_limits", "seven_day", "resets_at" }));
         buf[0] = .{
             .name = "5h",
-            .pct = pctOr(h5),
-            .reset = resetOr(numAt(root, &.{ "rate_limits", "five_hour", "resets_at" })),
+            .pct = currentPct(pctOr(h5), h5_reset, now),
+            .reset = h5_reset,
         };
         buf[1] = .{
             .name = "7d",
-            .pct = pctOr(d7),
-            .reset = resetOr(numAt(root, &.{ "rate_limits", "seven_day", "resets_at" })),
+            .pct = currentPct(pctOr(d7), d7_reset, now),
+            .reset = d7_reset,
         };
         return .{ .source = "claude", .windows = buf[0..2] };
     }
@@ -660,7 +662,7 @@ fn collectQuota(root: std.json.Value, buf: []quota_mod.Window, now: i64) Quota {
                 }
                 buf[n] = .{
                     .name = e.key_ptr.*,
-                    .pct = @intFromFloat(@round(used)),
+                    .pct = currentPct(@intFromFloat(@round(used)), reset, now),
                     .reset = reset,
                 };
                 n += 1;
@@ -974,6 +976,12 @@ fn pctOr(v: ?f64) i64 {
     return if (n < 0 or n > 100) quota_mod.absent else n;
 }
 
+/// An expired reading belongs to the previous window. Its current usage is
+/// unknown until the source reports the new one.
+fn currentPct(pct: i64, reset: i64, now: i64) i64 {
+    return if (reset != quota_mod.absent and reset <= now) quota_mod.absent else pct;
+}
+
 /// A reset timestamp, or `quota_mod.absent` when it is missing or not positive.
 fn resetOr(v: ?f64) i64 {
     const n = whole(v) orelse return quota_mod.absent;
@@ -993,9 +1001,13 @@ fn relativeToAlias(cwd: []const u8, alias_root: ?[]const u8) ?[]const u8 {
     const root = std.mem.trimEnd(u8, root_raw, "\\/");
     const trimmed_cwd = std.mem.trimEnd(u8, cwd, "\\/");
 
-    if (std.ascii.eqlIgnoreCase(trimmed_cwd, root)) return "";
+    if (trimmed_cwd.len < root.len) return null;
+    for (root, trimmed_cwd[0..root.len]) |a, b| {
+        if ((a == '\\' or a == '/') and (b == '\\' or b == '/')) continue;
+        if (std.ascii.toLower(a) != std.ascii.toLower(b)) return null;
+    }
+    if (trimmed_cwd.len == root.len) return "";
     if (trimmed_cwd.len <= root.len + 1) return null;
-    if (!std.ascii.eqlIgnoreCase(trimmed_cwd[0..root.len], root)) return null;
     const c = trimmed_cwd[root.len];
     if (c != '\\' and c != '/') return null;
     return trimmed_cwd[root.len + 1 ..];
@@ -1101,6 +1113,13 @@ test "relativeToAlias strips the root" {
     try std.testing.expectEqualStrings("src\\core", relativeToAlias("C:\\proj\\owl\\src\\core", "C:\\proj\\owl").?);
     try std.testing.expectEqualStrings("", relativeToAlias("C:\\proj\\owl", "C:\\proj\\owl").?);
     try std.testing.expectEqualStrings("src", relativeToAlias("/srv/owl/src", "/srv/owl/").?);
+}
+
+test "relativeToAlias matches mixed Windows separators and drive case" {
+    try std.testing.expectEqualStrings("src/core", relativeToAlias("c:/proj/owl/src/core", "C:\\proj\\owl").?);
+    try std.testing.expectEqualStrings("src\\core", relativeToAlias("C:\\proj\\owl\\src\\core", "c:/proj/owl").?);
+    try std.testing.expectEqualStrings("", relativeToAlias("c:/proj/owl", "C:\\proj\\owl\\").?);
+    try std.testing.expect(relativeToAlias("c:/proj/owl-extra/src", "C:\\proj\\owl") == null);
 }
 
 test "relativeToAlias refuses a sibling with a shared prefix" {
@@ -1232,6 +1251,20 @@ test "collectQuota inverts Antigravity's remaining fraction" {
     try std.testing.expectEqual(@as(i64, 1790000000), q.windows[0].reset);
 }
 
+test "collectQuota omits an Argon weekly reading after its reset" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    var buf: [quota_mod.max_windows]quota_mod.Window = undefined;
+    const json = "{\"quota\":{\"gemini-argon-wtu-weekly\":{\"remaining_fraction\":0,\"reset_time\":2000}}}";
+    const before = try testQuota(a.allocator(), json, &buf, 1999);
+    try std.testing.expectEqual(@as(i64, 100), before.windows[0].pct);
+    const after = try testQuota(a.allocator(), json, &buf, 2000);
+    try std.testing.expectEqualStrings("gemini-argon-wtu-weekly", after.windows[0].name);
+    try std.testing.expectEqual(quota_mod.absent, after.windows[0].pct);
+    var line_buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("2000\n", try quota_mod.formatLine(&line_buf, .{ .now = 2000, .source = after.source, .windows = after.windows }));
+}
+
 test "collectQuota anchors a countdown to now" {
     var a = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer a.deinit();
@@ -1307,6 +1340,30 @@ test "render omits a Claude window the payload gave no level for" {
     try std.testing.expect(std.mem.indexOf(u8, out, "47%") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "0%") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, " / ") == null);
+}
+
+test "render collapses a mixed-separator alias but keeps a sibling path" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    var env: std.process.Environ.Map = .init(a.allocator());
+    try env.put("NIX_ALIAS", "owl");
+    try env.put("NIX_ALIAS_PATH", "C:\\proj\\owl");
+    const inside = try testRender(a.allocator(), "{\"cwd\":\"c:/proj/owl/src/core\",\"model\":{\"display_name\":\"M\"}}", &env);
+    try std.testing.expect(std.mem.indexOf(u8, inside, "(owl)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inside, "src/core") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inside, "c:/proj/owl/src/core") == null);
+
+    const sibling = try testRender(a.allocator(), "{\"cwd\":\"c:/proj/owl-extra/src\",\"model\":{\"display_name\":\"M\"}}", &env);
+    try std.testing.expect(std.mem.indexOf(u8, sibling, "c:/proj/owl-extra/src") != null);
+}
+
+test "render omits an expired Argon weekly percentage" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    var env: std.process.Environ.Map = .init(a.allocator());
+    const out = try testRender(a.allocator(), "{\"quota\":{\"gemini-argon-wtu-weekly\":{\"remaining_fraction\":0,\"reset_time\":2000}}}", &env);
+    try std.testing.expect(std.mem.indexOf(u8, out, "100%") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "argon") == null);
 }
 
 test "render gates the prompt-cache countdown on observed boolean state and valid expiry" {
