@@ -20,6 +20,7 @@ const hoot_mod = @import("hoot.zig");
 const quota_mod = @import("quota.zig");
 const cache = @import("cache.zig");
 const codex_quota = @import("codex_quota.zig");
+const agy_quota = @import("agy_quota.zig");
 const quota_report = @import("quota_report.zig");
 const codex_peek = @import("codex_peek.zig");
 const peers_mod = @import("peers.zig");
@@ -176,6 +177,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len > 1 and std.mem.eql(u8, args[1], "codex-quota")) {
         return codex_quota.run(init, args[2..]);
+    }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "agy-quota")) {
+        return agy_quota.run(init, args[2..]);
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "quota")) {
         return quota_report.run(init, args[2..]);
@@ -604,7 +608,7 @@ fn render(
 
 /// What the payload said about quota, reduced to the one shape the renderer and
 /// the log both work in.
-const Quota = struct {
+pub const Quota = struct {
     /// Which tool sent it. Names the log file, so it stays short and ASCII.
     source: []const u8,
     windows: []const quota_mod.Window,
@@ -620,7 +624,7 @@ const Quota = struct {
 /// A Claude window whose percentage is missing is still returned, so that a lone
 /// number is never mistaken for the other window; `quota_mod` drops it from the
 /// log, where an omitted field is already the signal.
-fn collectQuota(root: std.json.Value, buf: []quota_mod.Window, now: i64) Quota {
+pub fn collectQuota(root: std.json.Value, buf: []quota_mod.Window, now: i64) Quota {
     const h5 = numAt(root, &.{ "rate_limits", "five_hour", "used_percentage" });
     const d7 = numAt(root, &.{ "rate_limits", "seven_day", "used_percentage" });
     if (h5 != null or d7 != null) {
@@ -944,7 +948,7 @@ fn sessionLabel(env: *std.process.Environ.Map, cwd: []const u8) []const u8 {
 
 /// Where the dirty cache lives. Falls back to the current directory rather than
 /// failing, since a missing cache only costs a git call.
-fn tmpDir(env: *std.process.Environ.Map) []const u8 {
+pub fn tmpDir(env: *const std.process.Environ.Map) []const u8 {
     return quota_mod.envSet(env, "TEMP") orelse quota_mod.envSet(env, "TMPDIR") orelse ".";
 }
 
@@ -1058,6 +1062,7 @@ fn numAt(root: std.json.Value, path: []const []const u8) ?f64 {
 test {
     _ = hoot_mod;
     _ = codex_quota;
+    _ = agy_quota;
     _ = quota_report;
     _ = pace;
     _ = codex_peek;

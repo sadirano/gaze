@@ -3,6 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cache = @import("cache.zig");
+const agy_quota = @import("agy_quota.zig");
 const pace_mod = @import("pace.zig");
 const quota = @import("quota.zig");
 
@@ -10,10 +11,13 @@ pub const usage =
     \\gaze quota - every agent's 5h and weekly quota, and whether the weekly will get used.
     \\
     \\Reads samples from quota-<tool>.log in GAZE_QUOTA_DIR (or the local gaze state directory).
+    \\Automatically refreshes Agy via a hidden session when quota-agy.log is older than 5 minutes.
     \\  gaze quota                 colored table
     \\  gaze quota --no-color      plain table (also with NO_COLOR or piped output)
     \\  gaze quota --brief         one line per bucket, for agents
     \\  gaze quota --json          full report as JSON
+    \\  gaze quota --refresh       refresh Agy quota before reporting
+    \\  gaze quota --no-refresh    skip automatic Agy refresh (read logs only)
     \\  gaze quota --hours 16      active hours per day (default 24 or QUOTA_ACTIVE_HOURS)
     \\QUOTA_PLAN_<TOOL>=<days>d:<pct>  reach pct% of the weekly by day N, then pace the rest to the reset (e.g. QUOTA_PLAN_CODEX=4.5d:90)
     \\  -h, --help, --agent        this text
@@ -24,6 +28,7 @@ pub const usage =
 
 const five_h: i64 = 5 * 3600;
 const week: i64 = 7 * 86400;
+const auto_refresh_age_s: i64 = 300;
 const max_log: u64 = 64 * 1024 * 1024;
 pub const names = [_][]const u8{ "5h", "7d", "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly", "gemini-argon-wtu-weekly" };
 pub const Spec = struct { tool: []const u8, short: usize, weekly: usize, id: []const u8, name: []const u8, fallback: f64 };
@@ -546,9 +551,25 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         try Io.File.stderr().writeStreamingAll(io, msg);
         std.process.exit(2);
     }
-    const now = if (env.get("GAZE_QUOTA_NOW")) |raw| std.fmt.parseInt(i64, raw, 10) catch cache.nowSeconds(io) else cache.nowSeconds(io);
+    const now_override = env.get("GAZE_QUOTA_NOW");
+    var now = if (now_override) |raw| std.fmt.parseInt(i64, raw, 10) catch cache.nowSeconds(io) else cache.nowSeconds(io);
     const offset = localOffset();
     const base = try quota.stateDir(a, env);
+    const force_refresh = contains(args, "--refresh");
+    const no_refresh = contains(args, "--no-refresh");
+    if (!no_refresh and (force_refresh or now_override == null)) {
+        const agy_path = try std.fs.path.join(a, &.{ base, "quota-agy.log" });
+        const last_ts = quota.lastLogTime(io, agy_path);
+        const stale = last_ts == null or (now - last_ts.?) >= auto_refresh_age_s;
+        if (force_refresh or stale) {
+            agy_quota.refresh(a, io, env, .{ .directory = base }) catch |err| {
+                var err_buf: [256]u8 = undefined;
+                const msg = std.fmt.bufPrint(&err_buf, "quota: agy refresh failed ({s}); using cached log\n", .{@errorName(err)}) catch "";
+                Io.File.stderr().writeStreamingAll(io, msg) catch {};
+            };
+            if (now_override == null) now = cache.nowSeconds(io);
+        }
+    }
     const claude = try readLog(a, io, base, "claude");
     const codex = try readLog(a, io, base, "codex");
     const agy = try readLog(a, io, base, "agy");

@@ -46,6 +46,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/cache.zig` | `<unix seconds> <value>` one-line cache in the temp dir |
 | `src/quota.zig` | appends each source's quota samples to its own durable log, deduped, under a lock on the state file |
 | `src/codex_quota.zig` | `gaze codex-quota`: the JSON-RPC collector. Never on the render path |
+| `src/agy_quota.zig` | `gaze agy-quota`: launches a hidden Agy session until its statusLine emits quota. Never on the render path |
 | `src/codex_peek.zig` | Codex's limits, read from its session transcripts. Cached |
 | `src/peers.zig` | the other sources' levels, read from their logs |
 | `src/pace.zig` | the pace glyphs: activity profile, schedule and capacity. Cached inputs |
@@ -124,8 +125,10 @@ Before adding a third tool, look for what it already writes to disk. gaze reads
 
 ## gaze quota
 
-`gaze quota` is a read-only, explicit report over each source's own
-`quota-<source>.log`. It computes the remaining 5h windows, learns weekly cost
+`gaze quota` is an explicit report over each source's own
+`quota-<source>.log`. When `GAZE_QUOTA_NOW` is unset and `--no-refresh` is not
+passed, it refreshes Agy via `agy_quota.zig` if `quota-agy.log` is missing or at
+least 5 minutes old (`--refresh` forces it). It computes the remaining 5h windows, learns weekly cost
 per 5h point from log history, and prints a table, `--brief`, or `--json`.
 `--hours` adjusts active time per day. `GAZE_QUOTA_NOW` overrides the clock for
 tests. Missing logs appear as unsampled buckets; this command is never called
