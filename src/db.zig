@@ -6,7 +6,9 @@ const sqlite = @import("sqlite.zig");
 const report = @import("quota_report.zig");
 const quota = @import("quota.zig");
 
-pub const rule_version: i64 = 4;
+/// 5: `report.parseLine` now keeps fields the log wrote without an `@reset`
+/// half (Z AI's idle windows), so rows indexed before that lack them.
+pub const rule_version: i64 = 5;
 pub const schema_version: i64 = 1;
 const max_line = 4096;
 const chunk_size = 64 * 1024;
@@ -106,7 +108,14 @@ fn contextText(a: Allocator, fields: [report.names.len]?quota.Reading) ![]const 
     defer out.deinit();
     for (fields, 0..) |field, i| if (field) |v| {
         if (out.written().len != 0) try out.writer.writeByte(' ');
-        try out.writer.print("{s}={d}@{d}", .{ report.names[i], v.pct, v.reset });
+        // An absent reset is written the way the log writes it - no `@` half -
+        // so `contextFields` re-parses it into the same reading instead of
+        // dropping `@-1` as malformed and losing the window from the checkpoint.
+        if (v.reset != quota.absent) {
+            try out.writer.print("{s}={d}@{d}", .{ report.names[i], v.pct, v.reset });
+        } else {
+            try out.writer.print("{s}={d}", .{ report.names[i], v.pct });
+        }
     };
     return a.dupe(u8, out.written());
 }
@@ -710,4 +719,86 @@ test "stale description and records share a pinned reader snapshot" {
     defer latest.close();
     try std.testing.expectEqualStrings("claude=999", try staleDescription(a, &latest));
     try std.testing.expectEqual(@as(i64, 2), try scalar(&latest, "SELECT count(*) FROM records"));
+}
+
+test "context checkpoint round-trips a reading with no reset" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fields: [report.names.len]?quota.Reading = @splat(null);
+    for (report.names, 0..) |name, i| {
+        if (std.mem.eql(u8, name, "zai-5h")) fields[i] = .{ .pct = 0, .reset = quota.absent };
+        if (std.mem.eql(u8, name, "zai-7d")) fields[i] = .{ .pct = 40, .reset = 60000 };
+    }
+    // Written the way the log writes it (no `@` half), so the next incremental
+    // sync re-parses the idle window instead of silently dropping `@-1`.
+    const text = try contextText(a, fields);
+    try std.testing.expectEqualStrings("zai-5h=0 zai-7d=40@60000", text);
+    try std.testing.expectEqualDeep(fields, try contextFields(a, text));
+}
+
+/// The `windows` rows plus the ingest checkpoint context of the zai source.
+fn zaiState(a: Allocator, dir: []const u8) ![]const u8 {
+    var d = try openReader(a, dir, 1000);
+    defer d.close();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var w = try d.prepare("SELECT off,name,pct,reset FROM windows WHERE source='zai' ORDER BY off,name");
+    defer w.finalize();
+    while (try w.step() == .row) {
+        try out.writer.print("{d}\t{s}\t{d}\t{d}\n", .{ w.columnI64(0), w.columnText(1) orelse "", w.columnI64(2), w.columnI64(3) });
+    }
+    var c = try d.prepare("SELECT context FROM ingest WHERE source='zai'");
+    defer c.finalize();
+    while (try c.step() == .row) {
+        try out.writer.print("context {s}\n", .{c.columnText(0) orelse ""});
+    }
+    return a.dupe(u8, out.written());
+}
+
+test "a zai log with an idle window syncs the same in steps and from scratch" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = "1000\tzai-5h=30@2000\tzai-7d=40@60000\n";
+    const idle = "1100\tzai-5h=0\tzai-7d=40@60000\n";
+
+    // Incremental: sync after each line, then once more over nothing, so the
+    // checkpoint has to survive its own round trip.
+    var stepped = std.testing.tmpDir(.{});
+    defer stepped.cleanup();
+    var step_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const stepped_dir = try testDir(&stepped, io, &step_buf);
+    {
+        const f = try stepped.dir.createFile(io, "quota-zai.log", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, first);
+    }
+    _ = try sync(a, io, stepped_dir, 1000, 100, false);
+    {
+        const f = try stepped.dir.createFile(io, "quota-zai.log", .{ .truncate = false, .read = true });
+        defer f.close(io);
+        try f.writePositionalAll(io, idle, (try f.stat(io)).size);
+    }
+    _ = try sync(a, io, stepped_dir, 1000, 200, false);
+    _ = try sync(a, io, stepped_dir, 1000, 300, false);
+
+    // From scratch: the same final log in one piece.
+    var whole = std.testing.tmpDir(.{});
+    defer whole.cleanup();
+    var whole_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const whole_dir = try testDir(&whole, io, &whole_buf);
+    {
+        const f = try whole.dir.createFile(io, "quota-zai.log", .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, first ++ idle);
+    }
+    _ = try sync(a, io, whole_dir, 1000, 300, false);
+
+    try std.testing.expectEqualStrings(try zaiState(a, whole_dir), try zaiState(a, stepped_dir));
+    // The idle window is genuinely in the index, not equally absent both ways.
+    const state = try zaiState(a, stepped_dir);
+    try std.testing.expect(std.mem.indexOf(u8, state, "zai-5h\t0\t-1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state, "context zai-5h=0 zai-7d=40@60000\n") != null);
 }

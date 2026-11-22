@@ -21,6 +21,7 @@ const quota_mod = @import("quota.zig");
 const cache = @import("cache.zig");
 const codex_quota = @import("codex_quota.zig");
 const agy_quota = @import("agy_quota.zig");
+const zai_quota = @import("zai_quota.zig");
 const quota_report = @import("quota_report.zig");
 const codex_peek = @import("codex_peek.zig");
 const peers_mod = @import("peers.zig");
@@ -180,6 +181,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "agy-quota")) {
         return agy_quota.run(init, args[2..]);
+    }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "zai-quota")) {
+        return zai_quota.run(init, args[2..]);
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "quota")) {
         return quota_report.run(init, args[2..]);
@@ -1063,6 +1067,7 @@ test {
     _ = hoot_mod;
     _ = codex_quota;
     _ = agy_quota;
+    _ = zai_quota;
     _ = quota_report;
     _ = pace;
     _ = codex_peek;

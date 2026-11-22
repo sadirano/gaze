@@ -4,6 +4,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cache = @import("cache.zig");
 const agy_quota = @import("agy_quota.zig");
+const zai_quota = @import("zai_quota.zig");
 const pace_mod = @import("pace.zig");
 const quota = @import("quota.zig");
 
@@ -12,12 +13,15 @@ pub const usage =
     \\
     \\Reads samples from quota-<tool>.log in GAZE_QUOTA_DIR (or the local gaze state directory).
     \\Automatically refreshes Agy via a hidden session when quota-agy.log is older than 5 minutes.
+    \\Z AI is refreshed the same way from its usage endpoint when a key is configured
+    \\(%APPDATA%/sadirano/glm/key, else the ZAI_API_KEY credential nix stores); without
+    \\one its bucket is absent, and with one it renders like every other source.
     \\  gaze quota                 colored table
     \\  gaze quota --no-color      plain table (also with NO_COLOR or piped output)
     \\  gaze quota --brief         one line per bucket, for agents
     \\  gaze quota --json          full report as JSON
-    \\  gaze quota --refresh       refresh Agy quota before reporting
-    \\  gaze quota --no-refresh    skip automatic Agy refresh (read logs only)
+    \\  gaze quota --refresh       refresh Agy and Z AI quota before reporting
+    \\  gaze quota --no-refresh    skip the automatic refreshes (read logs only)
     \\  gaze quota --hours 16      active hours per day (default 24 or QUOTA_ACTIVE_HOURS)
     \\QUOTA_PLAN_<TOOL>=<days>d:<pct>  reach pct% of the weekly by day N, then pace the rest to the reset (e.g. QUOTA_PLAN_CODEX=4.5d:90)
     \\  -h, --help, --agent        this text
@@ -30,8 +34,11 @@ const five_h: i64 = 5 * 3600;
 const week: i64 = 7 * 86400;
 const auto_refresh_age_s: i64 = 300;
 const max_log: u64 = 64 * 1024 * 1024;
-pub const names = [_][]const u8{ "5h", "7d", "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly", "gemini-argon-wtu-weekly" };
-pub const Spec = struct { tool: []const u8, short: usize, weekly: usize, id: []const u8, name: []const u8, fallback: f64 };
+pub const names = [_][]const u8{ "5h", "7d", "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly", "gemini-argon-wtu-weekly", zai_quota.win_5h, zai_quota.win_7d };
+/// `names` is positional; these anchor the two Z AI windows at its end.
+const zai_5h_idx = 7;
+const zai_7d_idx = 8;
+pub const Spec = struct { tool: []const u8, short: usize, weekly: usize, id: []const u8, name: []const u8, fallback: f64, zai: ?ZaiMeta = null, tolerates_absent_reset: bool = false };
 pub const specs = [_]Spec{
     .{ .tool = "claude", .short = 0, .weekly = 1, .id = "claude/claude", .name = "Claude", .fallback = 0.125 },
     .{ .tool = "codex", .short = 0, .weekly = 1, .id = "codex/codex", .name = "Codex", .fallback = 0.15 },
@@ -44,7 +51,6 @@ pub const WeeklySpec = struct { tool: []const u8, weekly: usize, id: []const u8,
 pub const weekly_specs = [_]WeeklySpec{
     .{ .tool = "agy", .weekly = 6, .id = "agy/argon", .name = "Agy argon" },
 };
-const bucket_count = specs.len + weekly_specs.len;
 const Point = quota.Reading;
 pub const Row = struct { ts: i64, fields: [names.len]?Point = @splat(null) };
 pub const Rows = []const Row;
@@ -53,7 +59,7 @@ const Window = struct { first_short: i64, max_short: i64, first_week: i64, last_
 const Ratio = struct { value: ?f64, windows: usize };
 
 const WindowJson = struct { used: i64, resets_at: ?i64, stale: bool };
-const WeeklyJson = struct { used: i64, resets_at: i64, stale: bool };
+const WeeklyJson = struct { used: i64, resets_at: ?i64, stale: bool };
 const BlocksJson = struct { usable: f64, current: f64, after_current: f64, full: i64 };
 const RatioJson = struct { value: f64, source: []const u8, windows: usize };
 const PlanJson = struct { days: f64, target: f64, deadline: i64, phase: []const u8 };
@@ -73,6 +79,11 @@ const Sampled = struct {
     schedule: ?ScheduleJson,
     plan_config: ?pace_mod.Plan = null,
     plan: ?PlanJson = null,
+    /// Z AI only: the GLM plan level and whether the vendor's peak pricing
+    /// window is in force. Null for every other source, which renders exactly
+    /// the standard shape.
+    level: ?[]const u8 = null,
+    peak: ?bool = null,
 };
 /// The status line's glyphs and the numbers behind them, from the same
 /// evaluator. Null when the sample's week has reset (nothing to compare).
@@ -98,6 +109,21 @@ const WeeklyOnly = struct {
 const Unsampled = struct { id: []const u8, name: []const u8, sampled: bool = false, plan_config: ?pace_mod.Plan = null };
 const Bucket = union(enum) { sampled: Sampled, weekly_only: WeeklyOnly, unsampled: Unsampled };
 
+/// Z AI's additions to the standard bucket: the GLM plan level (`lite`, ...)
+/// and whether the vendor's peak pricing window (Mon-Fri 06:00-10:00 UTC) is
+/// in force. The level rides in the id, the display name and the JSON's own
+/// field; the peak mark sits on the table's header line.
+pub const ZaiMeta = struct { level: []const u8 = "", peak: bool = false };
+
+/// The Z AI bucket, built once the plan level is known: the same shape as
+/// Claude's and Codex's, with the ratio default derived from the plan's credit
+/// limits until the log has taught a real one.
+fn zaiSpec(a: Allocator, level: []const u8, peak: bool) !Spec {
+    const id = if (level.len > 0) try std.fmt.allocPrint(a, "zai/{s}", .{level}) else "zai";
+    const name = if (level.len > 0) try std.fmt.allocPrint(a, "Z AI {s}", .{level}) else "Z AI";
+    return .{ .tool = "zai", .short = zai_5h_idx, .weekly = zai_7d_idx, .id = id, .name = name, .fallback = zai_quota.defaultRatio(level), .zai = .{ .level = level, .peak = peak }, .tolerates_absent_reset = true };
+}
+
 fn digits(raw: []const u8) bool {
     if (raw.len == 0) return false;
     for (raw) |c| if (c < '0' or c > '9') {
@@ -116,14 +142,22 @@ pub fn parseLine(line: []const u8) ?Row {
     var item: ?[]const u8 = first;
     while (item) |field| : (item = parts.next()) {
         const eq = std.mem.indexOfScalar(u8, field, '=') orelse continue;
-        const at_rel = std.mem.indexOfScalar(u8, field[eq + 1 ..], '@') orelse continue;
-        const at = eq + 1 + at_rel;
-        const pct_raw = field[eq + 1 .. at];
-        const reset_raw = field[at + 1 ..];
-        if (!digits(pct_raw) or !digits(reset_raw)) continue;
+        const value = field[eq + 1 ..];
+        // The log format says "no reset known" by omitting the `@reset` half.
+        // Only Z AI's names may do that (its endpoint drops `nextResetTime`
+        // while a window sits idle): for every other source a resetless field
+        // is malformed and rejected, as it was before the zai windows existed.
+        const reset_optional = std.mem.startsWith(u8, field[0..eq], "zai-");
+        const at = std.mem.indexOfScalar(u8, value, '@');
+        const pct_raw = if (at) |i| value[0..i] else value;
+        if (!digits(pct_raw)) continue;
         const pct = std.fmt.parseInt(i64, pct_raw, 10) catch continue;
         if (pct < 0 or pct > 100) continue;
-        const reset = std.fmt.parseInt(i64, reset_raw, 10) catch continue;
+        const reset: i64 = if (at) |i| r: {
+            const reset_raw = value[i + 1 ..];
+            if (!digits(reset_raw)) continue;
+            break :r std.fmt.parseInt(i64, reset_raw, 10) catch continue;
+        } else if (reset_optional) quota.absent else continue;
         for (names, 0..) |name, i| {
             if (std.mem.eql(u8, field[0..eq], name)) row.fields[i] = .{ .pct = pct, .reset = reset };
         }
@@ -191,6 +225,9 @@ pub fn learnRatio(a: Allocator, rows: Rows, short: usize, weekly: usize) !Ratio 
     for (rows) |row| {
         const s = row.fields[short] orelse continue;
         const w = row.fields[weekly] orelse continue;
+        // A reading without a reset cannot place its window: bucketing it on
+        // resetKey(absent) would pool unrelated rows into one fake window.
+        if (s.reset == quota.absent or w.reset == quota.absent) continue;
         const entry = try windows.getOrPut(.{ .short = resetKey(s.reset), .weekly = resetKey(w.reset) });
         if (!entry.found_existing) {
             entry.value_ptr.* = .{ .first_short = s.pct, .max_short = s.pct, .first_week = w.pct, .last_week = w.pct };
@@ -250,10 +287,14 @@ fn measureWithPlan(a: Allocator, rows: Rows, spec: Spec, now: i64, hours: f64, t
     var i = rows.len;
     while (i > 0) {
         i -= 1;
-        if (rows[i].fields[spec.short] != null and rows[i].fields[spec.weekly] != null) {
-            latest = rows[i];
-            break;
-        }
+        const cand_s = rows[i].fields[spec.short] orelse continue;
+        const cand_w = rows[i].fields[spec.weekly] orelse continue;
+        // Only the zai spec tolerates a reading without a reset; everywhere
+        // else such a row is not a candidate, so a resetless newest row can
+        // never override the last full one.
+        if (!spec.tolerates_absent_reset and (cand_s.reset == quota.absent or cand_w.reset == quota.absent)) continue;
+        latest = rows[i];
+        break;
     }
     const row = latest orelse return .{ .unsampled = .{ .id = spec.id, .name = spec.name, .plan_config = configured } };
     const s = row.fields[spec.short].?;
@@ -263,14 +304,18 @@ fn measureWithPlan(a: Allocator, rows: Rows, spec: Spec, now: i64, hours: f64, t
     const s_pct: i64 = if (s_stale) 0 else s.pct;
     const w_pct: i64 = if (w_stale) 0 else w.pct;
     // The tiny positive bias reproduces Python's ceil((now-reset)/week + 1e-9).
-    const w_reset = if (w_stale) w.reset + week * @as(i64, @intFromFloat(@ceil(@as(f64, @floatFromInt(now - w.reset)) / @as(f64, @floatFromInt(week)) + 1e-9))) else w.reset;
+    // An absent reset is never rolled forward: there is no boundary to align
+    // to, so the week simply has no known end (and no fabricated reset time).
+    const w_reset: ?i64 = if (w.reset == quota.absent) null else if (w_stale) w.reset + week * @as(i64, @intFromFloat(@ceil(@as(f64, @floatFromInt(now - w.reset)) / @as(f64, @floatFromInt(week)) + 1e-9))) else w.reset;
     const learned_ratio = try learnRatio(a, rows, spec.short, spec.weekly);
     const learned = learned_ratio.value != null and learned_ratio.windows >= 3;
     const ratio = if (learned) learned_ratio.value.? else spec.fallback;
     const cur_end = if (s_stale) now else s.reset;
     const cur_cap: f64 = if (s_stale) 0 else @as(f64, @floatFromInt(100 - s_pct)) / 100;
     var active_plan: ?PlanJson = null;
-    var endpoint = w_reset;
+    // No known weekly end leaves only the current window to count: an absent
+    // reset never stretches the endpoint to a guessed week boundary.
+    var endpoint = w_reset orelse now;
     var remaining: f64 = @floatFromInt(100 - w_pct);
     if (configured) |plan| if (!w_stale) {
         if (pace_mod.deadline(w.reset, plan)) |end| {
@@ -313,6 +358,8 @@ fn measureWithPlan(a: Allocator, rows: Rows, spec: Spec, now: i64, hours: f64, t
         .schedule = try schedule(a, rows, spec, row, now, hours, offset, configured),
         .plan_config = configured,
         .plan = active_plan,
+        .level = if (spec.zai) |z| z.level else null,
+        .peak = if (spec.zai) |z| z.peak else null,
     } };
 }
 
@@ -337,18 +384,13 @@ fn measureWeekly(rows: Rows, spec: WeeklySpec, now: i64, offset: i64) Bucket {
     } };
 }
 
-fn outputJson(a: Allocator, io: Io, now: i64, hours: f64, buckets: [bucket_count]Bucket) !void {
+fn outputJson(a: Allocator, io: Io, now: i64, hours: f64, buckets: []const Bucket) !void {
     const out = Io.File.stdout();
     const head = try std.fmt.allocPrint(a, "{{\n  \"now\": {d},\n  \"active_hours\": {d},\n  \"buckets\": [\n", .{ now, hours });
     try out.writeStreamingAll(io, head);
     for (buckets, 0..) |bucket, i| {
         const data = switch (bucket) {
-            .sampled => |s| blk: {
-                const base = try std.json.Stringify.valueAlloc(a, .{ .id = s.id, .name = s.name, .sampled = s.sampled, .sample_age_s = s.sample_age_s, .five_hour = s.five_hour, .weekly = s.weekly, .blocks = s.blocks, .ratio = s.ratio, .pace = s.pace, .max_spendable = s.max_spendable, .will_expire = s.will_expire, .verdict = s.verdict, .schedule = s.schedule }, .{});
-                if (s.plan_config == null) break :blk base;
-                const plan = try std.json.Stringify.valueAlloc(a, s.plan, .{});
-                break :blk try std.fmt.allocPrint(a, "{s},\"plan\":{s}}}", .{ base[0 .. base.len - 1], plan });
-            },
+            .sampled => |s| try sampledJson(a, s),
             .weekly_only => |o| try std.json.Stringify.valueAlloc(a, o, .{}),
             .unsampled => |u| blk: {
                 const base = try std.json.Stringify.valueAlloc(a, .{ .id = u.id, .name = u.name, .sampled = u.sampled }, .{});
@@ -361,6 +403,19 @@ fn outputJson(a: Allocator, io: Io, now: i64, hours: f64, buckets: [bucket_count
         try out.writeStreamingAll(io, if (i + 1 == buckets.len) "\n" else ",\n");
     }
     try out.writeStreamingAll(io, "  ]\n}\n");
+}
+
+/// One sampled bucket as JSON: the standard fields every source shares, plus
+/// `level` and `peak` on Z AI's bucket and `plan` when one is configured.
+fn sampledJson(a: Allocator, s: Sampled) ![]const u8 {
+    var out = try std.json.Stringify.valueAlloc(a, .{ .id = s.id, .name = s.name, .sampled = s.sampled, .sample_age_s = s.sample_age_s, .five_hour = s.five_hour, .weekly = s.weekly, .blocks = s.blocks, .ratio = s.ratio, .pace = s.pace, .max_spendable = s.max_spendable, .will_expire = s.will_expire, .verdict = s.verdict, .schedule = s.schedule }, .{});
+    if (s.level) |level| {
+        const level_json = try std.json.Stringify.valueAlloc(a, level, .{});
+        out = try std.fmt.allocPrint(a, "{s},\"level\":{s},\"peak\":{s}}}", .{ out[0 .. out.len - 1], level_json, if (s.peak orelse false) "true" else "false" });
+    }
+    if (s.plan_config == null) return out;
+    const plan = try std.json.Stringify.valueAlloc(a, s.plan, .{});
+    return std.fmt.allocPrint(a, "{s},\"plan\":{s}}}", .{ out[0 .. out.len - 1], plan });
 }
 
 fn paceText(a: Allocator, pace: ?f64) ![]const u8 {
@@ -396,7 +451,7 @@ fn scheduleText(a: Allocator, color: bool, s: Sampled) ![]const u8 {
     });
 }
 
-fn outputBrief(a: Allocator, io: Io, buckets: [bucket_count]Bucket) !void {
+fn outputBrief(a: Allocator, io: Io, buckets: []const Bucket) !void {
     for (buckets) |bucket| {
         const line = switch (bucket) {
             .unsampled => |u| try std.fmt.allocPrint(a, "{s} no-samples{s}\n", .{ u.id, if (u.plan_config != null) " plan=unavailable" else "" }),
@@ -404,17 +459,20 @@ fn outputBrief(a: Allocator, io: Io, buckets: [bucket_count]Bucket) !void {
                 try std.fmt.allocPrint(a, "{s} wk={d}% even={d:.0}% delta={d:.0}\n", .{ o.id, o.weekly.used, e, @as(f64, @floatFromInt(o.weekly.used)) - e })
             else
                 try std.fmt.allocPrint(a, "{s} wk={d}%\n", .{ o.id, o.weekly.used }),
-            .sampled => |s| blk: {
-                const suffix = if (s.plan_config) |plan| if (s.plan) |p|
-                    try std.fmt.allocPrint(a, " plan={d}%@{d}d:{s}", .{ plan.target, plan.days, p.phase })
-                else
-                    " plan=unavailable" else "";
-                if (s.schedule) |sc| break :blk try std.fmt.allocPrint(a, "{s} 5h={d}% wk={d}% pace={s} {s} sched={s} 5hsched={s} delta={d:.0}{s}\n", .{ s.id, s.five_hour.used, s.weekly.used, try paceText(a, s.pace), s.verdict, sc.weekly_glyph, sc.five_hour_glyph orelse ".", sc.delta, suffix });
-                break :blk try std.fmt.allocPrint(a, "{s} 5h={d}% wk={d}% pace={s} {s}{s}\n", .{ s.id, s.five_hour.used, s.weekly.used, try paceText(a, s.pace), s.verdict, suffix });
-            },
+            .sampled => |s| try briefSampled(a, s),
         };
         try Io.File.stdout().writeStreamingAll(io, line);
     }
+}
+
+/// The one-line shape every sampled bucket gets in `--brief`.
+fn briefSampled(a: Allocator, s: Sampled) ![]const u8 {
+    const suffix = if (s.plan_config) |plan| if (s.plan) |p|
+        try std.fmt.allocPrint(a, " plan={d}%@{d}d:{s}", .{ plan.target, plan.days, p.phase })
+    else
+        " plan=unavailable" else "";
+    if (s.schedule) |sc| return std.fmt.allocPrint(a, "{s} 5h={d}% wk={d}% pace={s} {s} sched={s} 5hsched={s} delta={d:.0}{s}\n", .{ s.id, s.five_hour.used, s.weekly.used, try paceText(a, s.pace), s.verdict, sc.weekly_glyph, sc.five_hour_glyph orelse ".", sc.delta, suffix });
+    return std.fmt.allocPrint(a, "{s} 5h={d}% wk={d}% pace={s} {s}{s}\n", .{ s.id, s.five_hour.used, s.weekly.used, try paceText(a, s.pace), s.verdict, suffix });
 }
 
 const SYSTEMTIME = extern struct {
@@ -485,12 +543,12 @@ fn weeklyOnlyText(a: Allocator, color: bool, now: i64, offset: i64, o: WeeklyOnl
         try colorize(a, color, "2", age),
         try colorize(a, color, "36", try bar(a, o.weekly.used)),
         @as(u64, @intCast(@max(0, o.weekly.used))),
-        try fmtAt(a, o.weekly.resets_at, offset),
-        try fmtLeft(a, o.weekly.resets_at - now),
+        try fmtAt(a, o.weekly.resets_at.?, offset),
+        try fmtLeft(a, o.weekly.resets_at.? - now),
         sched,
     });
 }
-fn outputTable(a: Allocator, io: Io, now: i64, hours: f64, buckets: [bucket_count]Bucket, color: bool) !void {
+fn outputTable(a: Allocator, io: Io, now: i64, hours: f64, buckets: []const Bucket, color: bool) !void {
     const offset = localOffset();
     const header = try std.fmt.allocPrint(a, "quota  {s}  active {d}h/day", .{ try fmtAt(a, now, offset), hours });
     try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "{s}\n", .{try colorize(a, color, "1", header)}));
@@ -501,33 +559,36 @@ fn outputTable(a: Allocator, io: Io, now: i64, hours: f64, buckets: [bucket_coun
                 if (u.plan_config != null) try Io.File.stdout().writeStreamingAll(io, "  plan    unavailable (no sample in this week)\n");
             },
             .weekly_only => |o| try Io.File.stdout().writeStreamingAll(io, try weeklyOnlyText(a, color, now, offset, o)),
-            .sampled => |s| {
-                const age = @divFloor(s.sample_age_s, 60);
-                const when = if (s.five_hour.stale) "window reset since sample" else try std.fmt.allocPrint(a, "resets {s} (in {s})", .{ try fmtAt(a, s.five_hour.resets_at.?, offset), try fmtLeft(a, s.five_hour.resets_at.? - now) });
-                const s_color: []const u8 = if (s.five_hour.used >= 90) "31" else if (s.five_hour.used >= 60) "33" else "32";
-                const src = if (std.mem.eql(u8, s.ratio.source, "learned")) try std.fmt.allocPrint(a, "learned from {d} windows", .{s.ratio.windows}) else "default, too little history";
-                const remaining = if (s.plan) |p| if (std.mem.eql(u8, p.phase, "plan"))
-                    try std.fmt.allocPrint(a, "{d}", .{@max(0, p.target - @as(f64, @floatFromInt(s.weekly.used)))})
-                else
-                    try std.fmt.allocPrint(a, "{d}", .{100 - s.weekly.used}) else try std.fmt.allocPrint(a, "{d}", .{100 - s.weekly.used});
-                const in_plan = if (s.plan) |p| std.mem.eql(u8, p.phase, "plan") else false;
-                const verdict = if (std.mem.eql(u8, s.verdict, "target_met")) "plan target met" else if (std.mem.eql(u8, s.verdict, "spent")) "weekly used up" else if (std.mem.eql(u8, s.verdict, "will_expire")) try std.fmt.allocPrint(a, "{d}% {s} even running every usable window flat out", .{ @as(i64, @intFromFloat(halfEven(s.will_expire))), if (in_plan) "short of the plan target at the deadline" else "of weekly WILL expire" }) else if (std.mem.eql(u8, s.verdict, "tight")) (if (in_plan) "tight: needs most windows run hard to reach the plan target" else "tight: needs most windows run hard to use it all") else if (in_plan) "on track to reach the plan target" else "on track to use it all";
-                const v_color: []const u8 = if (std.mem.eql(u8, s.verdict, "will_expire")) "31" else if (std.mem.eql(u8, s.verdict, "tight")) "33" else "32";
-                const head = try std.fmt.allocPrint(a, "\n{s}  {s}\n  5h      {s} {d: >3}%  {s}\n  weekly  {s} {d: >3}%  resets {s} (in {s})\n", .{ try colorize(a, color, "1", s.name), try colorize(a, color, "2", try std.fmt.allocPrint(a, "sampled {d} min ago", .{age})), try colorize(a, color, s_color, try bar(a, s.five_hour.used)), @as(u64, @intCast(@max(0, s.five_hour.used))), when, try colorize(a, color, "36", try bar(a, s.weekly.used)), @as(u64, @intCast(@max(0, s.weekly.used))), try fmtAt(a, s.weekly.resets_at, offset), try fmtLeft(a, s.weekly.resets_at - now) });
-                const tail = try std.fmt.allocPrint(a, "  blocks  {d:.1} left (current {d:.1} + {d:.1} of {d} full)   ratio {d:.3} weekly per 5h point ({s}); a full window = {d:.1}% weekly\n  pace    {s} of every remaining window to spend the {s}% left (max spendable {d}%)  {s}\n", .{ s.blocks.usable, s.blocks.current, s.blocks.after_current, s.blocks.full, s.ratio.value, src, 100 * s.ratio.value, try colorize(a, color, v_color, try paceText(a, s.pace)), remaining, @as(i64, @intFromFloat(halfEven(@min(s.max_spendable, 999)))), try colorize(a, color, v_color, verdict) });
-                try Io.File.stdout().writeStreamingAll(io, head);
-                if (s.plan_config) |plan| {
-                    const plan_line = if (s.plan) |p| if (std.mem.eql(u8, p.phase, "plan"))
-                        try std.fmt.allocPrint(a, "  plan    {d}% by {s} ({d}d)\n", .{ plan.target, try fmtAt(a, p.deadline, offset), plan.days })
-                    else
-                        try std.fmt.allocPrint(a, "  plan    {d}% by {s} passed; pacing the rest to the reset\n", .{ plan.target, try fmtAt(a, p.deadline, offset) }) else "  plan    unavailable (no sample in this week)\n";
-                    try Io.File.stdout().writeStreamingAll(io, plan_line);
-                }
-                try Io.File.stdout().writeStreamingAll(io, tail);
-                try Io.File.stdout().writeStreamingAll(io, try scheduleText(a, color, s));
-            },
+            .sampled => |s| try Io.File.stdout().writeStreamingAll(io, try sampledText(a, color, now, offset, s)),
         }
     }
+}
+
+/// The standard sampled block - header (with Z AI's peak mark), levels, plan,
+/// blocks, pace and schedule - rendered by the same code for every source.
+fn sampledText(a: Allocator, color: bool, now: i64, offset: i64, s: Sampled) ![]const u8 {
+    const age = @divFloor(s.sample_age_s, 60);
+    const when = if (s.five_hour.stale) "window reset since sample" else try std.fmt.allocPrint(a, "resets {s} (in {s})", .{ try fmtAt(a, s.five_hour.resets_at.?, offset), try fmtLeft(a, s.five_hour.resets_at.? - now) });
+    const w_when: []const u8 = if (s.weekly.resets_at) |r| try std.fmt.allocPrint(a, "resets {s} (in {s})", .{ try fmtAt(a, r, offset), try fmtLeft(a, r - now) }) else "idle, no reset known";
+    const s_color: []const u8 = if (s.five_hour.used >= 90) "31" else if (s.five_hour.used >= 60) "33" else "32";
+    const src = if (std.mem.eql(u8, s.ratio.source, "learned")) try std.fmt.allocPrint(a, "learned from {d} windows", .{s.ratio.windows}) else "default, too little history";
+    const remaining = if (s.plan) |p| if (std.mem.eql(u8, p.phase, "plan"))
+        try std.fmt.allocPrint(a, "{d}", .{@max(0, p.target - @as(f64, @floatFromInt(s.weekly.used)))})
+    else
+        try std.fmt.allocPrint(a, "{d}", .{100 - s.weekly.used}) else try std.fmt.allocPrint(a, "{d}", .{100 - s.weekly.used});
+    const in_plan = if (s.plan) |p| std.mem.eql(u8, p.phase, "plan") else false;
+    const verdict = if (std.mem.eql(u8, s.verdict, "target_met")) "plan target met" else if (std.mem.eql(u8, s.verdict, "spent")) "weekly used up" else if (std.mem.eql(u8, s.verdict, "will_expire")) try std.fmt.allocPrint(a, "{d}% {s} even running every usable window flat out", .{ @as(i64, @intFromFloat(halfEven(s.will_expire))), if (in_plan) "short of the plan target at the deadline" else "of weekly WILL expire" }) else if (std.mem.eql(u8, s.verdict, "tight")) (if (in_plan) "tight: needs most windows run hard to reach the plan target" else "tight: needs most windows run hard to use it all") else if (in_plan) "on track to reach the plan target" else "on track to use it all";
+    const v_color: []const u8 = if (std.mem.eql(u8, s.verdict, "will_expire")) "31" else if (std.mem.eql(u8, s.verdict, "tight")) "33" else "32";
+    // Z AI's header carries the vendor's pricing window; everyone else's is
+    // untouched.
+    const peak_suffix: []const u8 = if (s.peak) |p| try std.fmt.allocPrint(a, " {s}", .{try colorize(a, color, if (p) "33" else "2", if (p) "(peak)" else "(off-peak)")}) else "";
+    const head = try std.fmt.allocPrint(a, "\n{s}  {s}{s}\n  5h      {s} {d: >3}%  {s}\n  weekly  {s} {d: >3}%  {s}\n", .{ try colorize(a, color, "1", s.name), try colorize(a, color, "2", try std.fmt.allocPrint(a, "sampled {d} min ago", .{age})), peak_suffix, try colorize(a, color, s_color, try bar(a, s.five_hour.used)), @as(u64, @intCast(@max(0, s.five_hour.used))), when, try colorize(a, color, "36", try bar(a, s.weekly.used)), @as(u64, @intCast(@max(0, s.weekly.used))), w_when });
+    const plan_line: []const u8 = if (s.plan_config) |plan| if (s.plan) |p| if (std.mem.eql(u8, p.phase, "plan"))
+        try std.fmt.allocPrint(a, "  plan    {d}% by {s} ({d}d)\n", .{ plan.target, try fmtAt(a, p.deadline, offset), plan.days })
+    else
+        try std.fmt.allocPrint(a, "  plan    {d}% by {s} passed; pacing the rest to the reset\n", .{ plan.target, try fmtAt(a, p.deadline, offset) }) else "  plan    unavailable (no sample in this week)\n" else "";
+    const tail = try std.fmt.allocPrint(a, "  blocks  {d:.1} left (current {d:.1} + {d:.1} of {d} full)   ratio {d:.3} weekly per 5h point ({s}); a full window = {d:.1}% weekly\n  pace    {s} of every remaining window to spend the {s}% left (max spendable {d}%)  {s}\n", .{ s.blocks.usable, s.blocks.current, s.blocks.after_current, s.blocks.full, s.ratio.value, src, 100 * s.ratio.value, try colorize(a, color, v_color, try paceText(a, s.pace)), remaining, @as(i64, @intFromFloat(halfEven(@min(s.max_spendable, 999)))), try colorize(a, color, v_color, verdict) });
+    return std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ head, plan_line, tail, try scheduleText(a, color, s) });
 }
 
 pub fn run(init: std.process.Init, args: []const []const u8) !void {
@@ -570,12 +631,41 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             if (now_override == null) now = cache.nowSeconds(io);
         }
     }
+    // Z AI is opt-in by key: without one nothing is fetched and its bucket is
+    // absent, leaving the other sources' output unchanged.
+    const zai_keyed = zai_quota.hasKey(a, io, env);
+    if (!no_refresh and zai_keyed and (force_refresh or now_override == null)) {
+        const zai_path = try std.fs.path.join(a, &.{ base, zai_quota.log_name });
+        const zai_last = quota.lastLogTime(io, zai_path);
+        if (force_refresh or zai_last == null or (now - zai_last.?) >= auto_refresh_age_s) {
+            // A failed fetch records nothing, so an unreachable endpoint would
+            // otherwise cost every render the full timeout again: the attempt
+            // stamp holds it to one try per interval (`--refresh` ignores the
+            // stamp) and the render path's deadline is shorter than the CLI's.
+            zai_quota.refresh(a, io, env, .{
+                .directory = base,
+                .timeout_ms = 4000,
+                .min_attempt_age_s = if (force_refresh) null else auto_refresh_age_s,
+            }) catch |err| {
+                var err_buf: [256]u8 = undefined;
+                const msg = std.fmt.bufPrint(&err_buf, "quota: zai refresh failed ({s}); using cached log\n", .{@errorName(err)}) catch "";
+                Io.File.stderr().writeStreamingAll(io, msg) catch {};
+            };
+            if (now_override == null) now = cache.nowSeconds(io);
+        }
+    }
     const claude = try readLog(a, io, base, "claude");
     const codex = try readLog(a, io, base, "codex");
     const agy = try readLog(a, io, base, "agy");
-    var buckets: [bucket_count]Bucket = undefined;
-    for (specs, 0..) |spec, i| {
-        const rows = if (i == 0) claude else if (i == 1) codex else agy;
+    const zai = if (zai_keyed) try readLog(a, io, base, zai_quota.source) else &.{};
+    var spec_list: std.ArrayList(Spec) = .empty;
+    for (specs) |spec| try spec_list.append(a, spec);
+    // Z AI is a standard bucket like the rest; only its id, name and ratio
+    // default wait on the plan level the last successful fetch left behind.
+    if (zai_keyed) try spec_list.append(a, try zaiSpec(a, zai_quota.readLevel(a, io, base), zai_quota.isPeak(now)));
+    var buckets: std.ArrayList(Bucket) = .empty;
+    for (spec_list.items) |spec| {
+        const rows = if (std.mem.eql(u8, spec.tool, "claude")) claude else if (std.mem.eql(u8, spec.tool, "codex")) codex else if (std.mem.eql(u8, spec.tool, "zai")) zai else agy;
         const key = try planKey(a, spec.tool);
         const raw = env.get(key);
         const plan = pace_mod.planFrom(raw);
@@ -583,20 +673,21 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             try Io.File.stderr().writeStreamingAll(io, try std.fmt.allocPrint(a, "quota: {s} must look like 4.5d:90, got '{s}'\n", .{ key, raw.? }));
             std.process.exit(2);
         }
-        buckets[i] = try measureWithPlan(a, rows, spec, now, hours, if (hours >= 24) 60 else 85, offset, plan);
+        try buckets.append(a, try measureWithPlan(a, rows, spec, now, hours, if (hours >= 24) 60 else 85, offset, plan));
     }
-    for (weekly_specs, specs.len..) |spec, i| buckets[i] = measureWeekly(if (std.mem.eql(u8, spec.tool, "agy")) agy else &.{}, spec, now, offset);
+    for (weekly_specs) |spec| try buckets.append(a, measureWeekly(if (std.mem.eql(u8, spec.tool, "agy")) agy else &.{}, spec, now, offset));
+    const list = try buckets.toOwnedSlice(a);
     for (args) |arg| if (std.mem.eql(u8, arg, "--json")) {
-        try outputJson(a, io, now, hours, buckets);
+        try outputJson(a, io, now, hours, list);
         return;
     };
     for (args) |arg| if (std.mem.eql(u8, arg, "--brief")) {
-        try outputBrief(a, io, buckets);
+        try outputBrief(a, io, list);
         return;
     };
     const no_color = env.get("NO_COLOR") != null;
     const color = !no_color and !contains(args, "--no-color") and (Io.File.stdout().isTty(io) catch false);
-    try outputTable(a, io, now, hours, buckets, color);
+    try outputTable(a, io, now, hours, list, color);
 }
 pub fn planKey(a: Allocator, tool: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "QUOTA_PLAN_{s}", .{try std.ascii.allocUpperString(a, tool)});
@@ -711,7 +802,7 @@ test "stale windows clear 5h and roll weekly forward" {
     try std.testing.expectEqual(@as(i64, 0), b.five_hour.used);
     try std.testing.expectEqual(@as(?i64, null), b.five_hour.resets_at);
     try std.testing.expectEqual(@as(i64, 0), b.weekly.used);
-    try std.testing.expectEqual(@as(i64, 4 * 604800), b.weekly.resets_at);
+    try std.testing.expectEqual(@as(?i64, 4 * 604800), b.weekly.resets_at);
 }
 
 test "report plan target and stale sample" {
@@ -753,11 +844,224 @@ test "a weekly-only allowance reports level, reset and the even burn" {
     defer std.testing.allocator.free(rows);
     const o = measureWeekly(rows, weekly_specs[0], 302400, 0).weekly_only;
     try std.testing.expectEqual(@as(i64, 40), o.weekly.used);
-    try std.testing.expectEqual(@as(i64, 604800), o.weekly.resets_at);
+    try std.testing.expectEqual(@as(?i64, 604800), o.weekly.resets_at);
     try std.testing.expectEqual(@as(i64, 302400 - 1000), o.sample_age_s);
     try std.testing.expectApproxEqAbs(@as(f64, 50), o.expected.?, 0.05);
     const reset = measureWeekly(rows, weekly_specs[0], 604800 + 10, 0).weekly_only;
     try std.testing.expectEqual(@as(i64, 0), reset.weekly.used);
     try std.testing.expectEqual(@as(?f64, null), reset.expected);
     try std.testing.expect(measureWeekly(rows[1..], weekly_specs[0], 302400, 0) == .unsampled);
+}
+
+test "parseLine keeps the zai windows in their own fields" {
+    const rows = try parseLog(std.testing.allocator, "1000\tzai-5h=25@9000\tzai-7d=40@60000\n");
+    defer std.testing.allocator.free(rows);
+    try std.testing.expectEqual(@as(i64, 25), rows[0].fields[zai_5h_idx].?.pct);
+    try std.testing.expectEqual(@as(i64, 9000), rows[0].fields[zai_5h_idx].?.reset);
+    try std.testing.expectEqual(@as(i64, 40), rows[0].fields[zai_7d_idx].?.pct);
+}
+
+test "parseLine keeps a window the log gave no reset for" {
+    // The collector writes `name=pct` while Z AI's window sits idle (no
+    // `nextResetTime`); the reading must survive as 0%-past-any-reset rather
+    // than vanishing, which is what printed `5h ?`.
+    const rows = try parseLog(std.testing.allocator, "1000\tzai-5h=0\tzai-7d=40@60000\n");
+    defer std.testing.allocator.free(rows);
+    try std.testing.expectEqual(@as(i64, 0), rows[0].fields[zai_5h_idx].?.pct);
+    try std.testing.expectEqual(@as(i64, quota.absent), rows[0].fields[zai_5h_idx].?.reset);
+    try std.testing.expectEqual(@as(i64, 40), rows[0].fields[zai_7d_idx].?.pct);
+    // A truncated `@` half is still junk, not a resetless reading.
+    const junk = parseLine("1000\tzai-5h=0@\tzai-7d=40@60000").?;
+    try std.testing.expect(junk.fields[zai_5h_idx] == null);
+}
+
+test "parseLine rejects a resetless field for claude, codex and agy names" {
+    // The optional reset exists for Z AI's idle windows only; every other
+    // source's `name=pct` is malformed again, as before the zai windows (and
+    // 3394044) had a reason to loosen it.
+    const row = parseLine("1000\t5h=10@9000\t7d=40\tgemini-5h=30\tgemini-weekly=30\t3p-5h=20\t3p-weekly=20\tgemini-argon-wtu-weekly=10").?;
+    try std.testing.expectEqual(@as(i64, 10), row.fields[0].?.pct);
+    for ([_]?Point{ row.fields[1], row.fields[2], row.fields[3], row.fields[4], row.fields[5], row.fields[6] }) |f| {
+        try std.testing.expect(f == null);
+    }
+    // The zai names keep a resetless reading while the valid zai field of the
+    // review's line survives the restriction.
+    const zai = parseLine("1000\tzai-5h=0\tzai-7d=40@60000").?;
+    try std.testing.expectEqual(@as(i64, quota.absent), zai.fields[zai_5h_idx].?.reset);
+    const mixed = parseLine("1000\tzai-5h=0@\tzai-7d=40@60000").?;
+    try std.testing.expect(mixed.fields[zai_5h_idx] == null);
+    try std.testing.expectEqual(@as(i64, 40), mixed.fields[zai_7d_idx].?.pct);
+}
+
+test "a resetless claude row never overrides the last full one" {
+    // A reading the parse rejected must not become `latest` either: the newest
+    // row's `7d=40` with no reset would read 0% against a fabricated week
+    // boundary, so the last full row stands.
+    const rows = try parseLog(std.testing.allocator, "1000\t5h=10@9000\t7d=20@60000\n1010\t5h=12@9000\t7d=40\n");
+    defer std.testing.allocator.free(rows);
+    const b = (try measure(std.testing.allocator, rows, specs[0], 1500, 24, 60, 0)).sampled;
+    try std.testing.expectEqual(@as(i64, 20), b.weekly.used);
+    try std.testing.expectEqual(@as(?i64, 60000), b.weekly.resets_at);
+    try std.testing.expectEqual(@as(i64, 10), b.five_hour.used);
+    try std.testing.expectEqual(@as(i64, 500), b.sample_age_s);
+}
+
+test "zaiSpec weaves the plan level into id, name and the ratio default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lite = try zaiSpec(a, "lite", true);
+    try std.testing.expectEqualStrings("zai/lite", lite.id);
+    try std.testing.expectEqualStrings("Z AI lite", lite.name);
+    try std.testing.expectEqualStrings("zai", lite.tool);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), lite.fallback, 1e-9); // 2000/10000
+    try std.testing.expectEqualStrings("lite", lite.zai.?.level);
+    try std.testing.expect(lite.zai.?.peak);
+    const bare = try zaiSpec(a, "", false);
+    try std.testing.expectEqualStrings("zai", bare.id);
+    try std.testing.expectEqualStrings("Z AI", bare.name);
+}
+
+test "a zai bucket renders through the same code as claude's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const now: i64 = 1790000000;
+    const rows_c = try parseLog(a, "1790000000\t5h=20@1790007200\t7d=40@1790259200\n");
+    const rows_z = try parseLog(a, "1790000000\tzai-5h=20@1790007200\tzai-7d=40@1790259200\n");
+    // Same inputs, so the only difference may come from the spec's zai extras.
+    var cs = (try measureWithPlan(a, rows_c, specs[0], now, 24, 60, 0, null)).sampled;
+    const zspec = Spec{ .tool = "zai", .short = zai_5h_idx, .weekly = zai_7d_idx, .id = "zai/lite", .name = "Z AI lite", .fallback = specs[0].fallback, .zai = .{ .level = "lite", .peak = false } };
+    const zs = (try measureWithPlan(a, rows_z, zspec, now, 24, 60, 0, null)).sampled;
+    cs.id = zs.id;
+    cs.name = zs.name;
+    cs.level = "lite";
+    cs.peak = false;
+    try std.testing.expectEqualStrings(try sampledText(a, false, now, 0, cs), try sampledText(a, false, now, 0, zs));
+    try std.testing.expectEqualStrings(try briefSampled(a, cs), try briefSampled(a, zs));
+    try std.testing.expectEqualStrings(try sampledJson(a, cs), try sampledJson(a, zs));
+    // Non-zai buckets never grow the extra fields.
+    const plain = (try measureWithPlan(a, rows_c, specs[0], now, 24, 60, 0, null)).sampled;
+    try std.testing.expect(plain.level == null and plain.peak == null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, try sampledJson(a, plain), "\"level\""));
+}
+
+test "the zai table block carries the standard lines and the peak mark" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const now: i64 = 1790000000;
+    const rows = try parseLog(a, "1790000000\tzai-5h=20@1790007200\tzai-7d=40@1790259200\n");
+    const zs = (try measureWithPlan(a, rows, try zaiSpec(a, "lite", false), now, 24, 60, 0, null)).sampled;
+    try std.testing.expectEqualStrings("zai/lite", zs.id);
+    try std.testing.expectEqualStrings("Z AI lite", zs.name);
+    try std.testing.expectEqualStrings("lite", zs.level.?);
+    try std.testing.expect(!zs.peak.?);
+    try std.testing.expectEqualStrings("default", zs.ratio.source);
+    try std.testing.expectEqualStrings(
+        \\Z AI lite  sampled 0 min ago (off-peak)
+        \\  5h      ####................  20%  resets Mon 16:13 (in 2h00m)
+        \\  weekly  ########............  40%  resets Thu 14:13 (in 3d00h)
+        \\  blocks  14.8 left (current 0.8 + 14.0 of 14 full)   ratio 0.200 weekly per 5h point (default, too little history); a full window = 20.0% weekly
+        \\  pace    20% of every remaining window to spend the 60% left (max spendable 296%)  on track to use it all
+        \\  schedule  wk - 5h -   40% used vs 57% on an even burn (-17); behind  (wall clock, too little history)
+    , std.mem.trim(u8, try sampledText(a, false, now, 0, zs), "\n"));
+    const peak = (try measureWithPlan(a, rows, try zaiSpec(a, "lite", true), now, 24, 60, 0, null)).sampled;
+    try std.testing.expect(std.mem.indexOf(u8, try sampledText(a, false, now, 0, peak), "sampled 0 min ago (peak)\n") != null);
+}
+
+test "the zai brief line matches the codex/claude shape" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const now: i64 = 1790000000;
+    const rows = try parseLog(a, "1790000000\tzai-5h=20@1790007200\tzai-7d=40@1790259200\n");
+    const zs = (try measureWithPlan(a, rows, try zaiSpec(a, "lite", false), now, 24, 60, 0, null)).sampled;
+    try std.testing.expectEqualStrings("zai/lite 5h=20% wk=40% pace=20% ok sched=- 5hsched=- delta=-17\n", try briefSampled(a, zs));
+}
+
+test "the zai json bucket is one standard bucket with level and peak" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const now: i64 = 1790000000;
+    const rows = try parseLog(a, "1790000000\tzai-5h=20@1790007200\tzai-7d=40@1790259200\n");
+    const zs = (try measureWithPlan(a, rows, try zaiSpec(a, "lite", false), now, 24, 60, 0, null)).sampled;
+    const json = try sampledJson(a, zs);
+    // One bucket, standard fields first, the zai extras after.
+    try std.testing.expect(std.mem.startsWith(u8, json, "{\"id\":\"zai/lite\",\"name\":\"Z AI lite\",\"sampled\":true,\"sample_age_s\":0,\"five_hour\":"));
+    for ([_][]const u8{ "\"five_hour\":", "\"weekly\":", "\"blocks\":", "\"ratio\":", "\"pace\":", "\"max_spendable\":", "\"will_expire\":", "\"verdict\":", "\"schedule\":", "\"level\":\"lite\"", "\"peak\":false" }) |field| {
+        try std.testing.expect(std.mem.indexOf(u8, json, field) != null);
+    }
+    // The round-1 shapes are gone.
+    for ([_][]const u8{ "\"window\"", "zai-5h", "zai-7d", "zai/5h", "zai/7d" }) |gone| {
+        try std.testing.expect(std.mem.indexOf(u8, json, gone) == null);
+    }
+}
+
+test "an idle 5h window reads 0% with no reset, like a window reset since sample" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const now: i64 = 1790001800; // 30 min after the sample
+    const rows = try parseLog(a, "1790000000\tzai-5h=0\tzai-7d=40@1790259200\n");
+    const zs = (try measureWithPlan(a, rows, try zaiSpec(a, "lite", false), now, 24, 60, 0, null)).sampled;
+    try std.testing.expectEqual(@as(i64, 0), zs.five_hour.used);
+    try std.testing.expectEqual(@as(?i64, null), zs.five_hour.resets_at);
+    try std.testing.expect(zs.five_hour.stale);
+    try std.testing.expectEqual(@as(i64, 40), zs.weekly.used);
+    const text = try sampledText(a, false, now, 0, zs);
+    try std.testing.expect(std.mem.indexOf(u8, text, "  5h      ....................   0%  window reset since sample\n") != null);
+    try std.testing.expectEqualStrings("zai/lite 5h=0% wk=40% pace=21% ok sched=- 5hsched=. delta=-17\n", try briefSampled(a, zs));
+    const json = try sampledJson(a, zs);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"five_hour\":{\"used\":0,\"resets_at\":null,\"stale\":true}") != null);
+}
+
+test "an idle zai week renders no reset and stays out of the math" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const now: i64 = 1790001800; // 30 min after the sample
+    const rows = try parseLog(a, "1790000000\tzai-5h=0\tzai-7d=0\n");
+    const zs = (try measureWithPlan(a, rows, try zaiSpec(a, "lite", false), now, 24, 60, 0, null)).sampled;
+    try std.testing.expectEqual(@as(i64, 0), zs.weekly.used);
+    try std.testing.expectEqual(@as(?i64, null), zs.weekly.resets_at);
+    try std.testing.expect(zs.weekly.stale);
+    // No known week end, so no capacity past the current window and no pace,
+    // deadline or schedule built on a fabricated boundary.
+    try std.testing.expectEqual(@as(f64, 0), zs.blocks.usable);
+    try std.testing.expectEqual(@as(i64, 0), zs.blocks.full);
+    try std.testing.expect(zs.pace == null);
+    try std.testing.expect(zs.schedule == null);
+    const text = try sampledText(a, false, now, 0, zs);
+    try std.testing.expect(std.mem.indexOf(u8, text, "resets") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "idle, no reset known") != null);
+    const json = try sampledJson(a, zs);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"weekly\":{\"used\":0,\"resets_at\":null,\"stale\":true}") != null);
+    // A plan cannot pace against a week with no end: it reports unavailable.
+    const planned = (try measureWithPlan(a, rows, try zaiSpec(a, "lite", false), now, 24, 60, 0, .{ .days = 4.5, .target = 90 })).sampled;
+    try std.testing.expect(planned.plan == null);
+    try std.testing.expect(planned.plan_config != null);
+}
+
+test "learnRatio ignores rows with an absent reset" {
+    // Rows 1-6 alone teach 0.2 over three windows. Rows 7-10 (one side
+    // resetless each) would pool into fake resetKey(absent) windows with
+    // 20-point short rises and shift both the ratio and the count if they
+    // were bucketed.
+    const rows = try parseLog(std.testing.allocator,
+        "1 zai-5h=0@1200 zai-7d=0@900000\n" ++
+            "2 zai-5h=20@1201 zai-7d=4@900001\n" ++
+            "3 zai-5h=0@2400 zai-7d=4@900000\n" ++
+            "4 zai-5h=20@2401 zai-7d=8@900001\n" ++
+            "5 zai-5h=0@3600 zai-7d=8@900000\n" ++
+            "6 zai-5h=20@3601 zai-7d=12@900001\n" ++
+            "7 zai-5h=0 zai-7d=50@700000\n" ++
+            "8 zai-5h=20 zai-7d=52@700001\n" ++
+            "9 zai-5h=30@5500 zai-7d=10\n" ++
+            "10 zai-5h=50@5501 zai-7d=14\n");
+    defer std.testing.allocator.free(rows);
+    const ratio = try learnRatio(std.testing.allocator, rows, zai_5h_idx, zai_7d_idx);
+    try std.testing.expectEqual(@as(usize, 3), ratio.windows);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), ratio.value.?, 0.00001);
 }

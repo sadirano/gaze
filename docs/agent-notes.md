@@ -47,6 +47,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/quota.zig` | appends each source's quota samples to its own durable log, deduped, under a lock on the state file |
 | `src/codex_quota.zig` | `gaze codex-quota`: the JSON-RPC collector. Never on the render path |
 | `src/agy_quota.zig` | `gaze agy-quota`: launches a hidden Agy session until its statusLine emits quota. Never on the render path |
+| `src/zai_quota.zig` | `gaze zai-quota`: fetches the Z AI credit-usage endpoint. Never on the render path |
 | `src/codex_peek.zig` | Codex's limits, read from its session transcripts. Cached |
 | `src/peers.zig` | the other sources' levels, read from their logs |
 | `src/pace.zig` | the pace glyphs: activity profile, schedule and capacity. Cached inputs |
@@ -120,6 +121,25 @@ by a peek and one recorded by a refresh cannot land under different names. The
 two surfaces spell the fields differently - the app-server sends `usedPercent`,
 the transcript `used_percent` - and that is the only thing that differs.
 
+Z AI writes nothing to disk, so there is nothing to peek: `zai_quota.zig` asks
+the vendor's usage endpoint directly (plan key from
+`%APPDATA%/sadirano/glm/key`, else the `ZAI_API_KEY` credential nix stores -
+never a shell). It runs only as the `zai-quota` collector or from `quota`'s
+refresh, with a 4 s deadline there and the empty `quota-zai.attempt`'s mtime
+holding a failed fetch to one try per 5 minutes; the render path still only
+ever reads `quota-zai.log`. A failed fetch records nothing, so the last good
+sample stays in place. The two credit windows (`zai-5h`, `zai-7d`) render as
+one standard bucket - blocks, pace and schedule like Claude's and Codex's -
+with the plan level (kept beside the log in `quota-zai.level`, replaced
+atomically and only after a sample has landed) woven into its id and name, the
+ratio default derived from the plan's credit limits (lite 2000/10000 = 0.2)
+until the log teaches one, and Z AI's peak window (Mon-Fri 06:00-10:00 UTC)
+marked on the header. An idle window whose response carries no
+`nextResetTime` logs as `zai-5h=0` with no `@reset` half: a resetless zai field
+is a reading that reads 0% ("window reset since sample"), never a missing one,
+and an idle week renders no reset time and stays out of the pace math; every
+other source's resetless field is malformed again, as before the zai windows.
+
 Before adding a third tool, look for what it already writes to disk. gaze reads
 `.git/HEAD` rather than running `git`, and this is the same move.
 
@@ -128,7 +148,9 @@ Before adding a third tool, look for what it already writes to disk. gaze reads
 `gaze quota` is an explicit report over each source's own
 `quota-<source>.log`. When `GAZE_QUOTA_NOW` is unset and `--no-refresh` is not
 passed, it refreshes Agy via `agy_quota.zig` if `quota-agy.log` is missing or at
-least 5 minutes old (`--refresh` forces it). It computes the remaining 5h windows, learns weekly cost
+least 5 minutes old (`--refresh` forces it), and Z AI via `zai_quota.zig` under
+the same rule when a key is configured - without one its bucket is absent.
+It computes the remaining 5h windows, learns weekly cost
 per 5h point from log history, and prints a table, `--brief`, or `--json`.
 `--hours` adjusts active time per day. `GAZE_QUOTA_NOW` overrides the clock for
 tests. Missing logs appear as unsampled buckets; this command is never called
