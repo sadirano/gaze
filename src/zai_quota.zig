@@ -103,7 +103,12 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
 /// The key never appears here: errors carry their name only.
 fn report(io: Io, err: anyerror) void {
     var buf: [256]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "gaze zai quota: {s}; no new sample recorded\n", .{@errorName(err)}) catch return;
+    const line = (if (last_status != 0 and err == error.ApiFailed)
+        std.fmt.bufPrint(&buf, "gaze zai quota: {s} (HTTP {d}); no new sample recorded\n", .{ @errorName(err), last_status })
+    else if (err == error.ApiFailed)
+        std.fmt.bufPrint(&buf, "gaze zai quota: {s} (code {d}: {s}); no new sample recorded\n", .{ @errorName(err), last_code, last_msg })
+    else
+        std.fmt.bufPrint(&buf, "gaze zai quota: {s}; no new sample recorded\n", .{@errorName(err)})) catch return;
     Io.File.stderr().writeStreamingAll(io, line) catch {};
 }
 
@@ -246,9 +251,10 @@ fn tryRecordResponse(a: Allocator, io: Io, directory: []const u8, raw: []const u
     const parsed = std.json.parseFromSlice(Value, a, json, .{}) catch return error.BadPayload;
     defer parsed.deinit();
     const code = number(field(parsed.value, "code"));
-    if (code == null or code.? != 200) return error.ApiFailed;
-    if (field(parsed.value, "success")) |s| {
-        if (s != .bool or !s.bool) return error.ApiFailed;
+    const ok = code != null and code.? == 200 and if (field(parsed.value, "success")) |s| (s == .bool and s.bool) else true;
+    if (!ok) {
+        noteApiError(code, string(field(parsed.value, "msg")));
+        return error.ApiFailed;
     }
     const reading = parse(a, parsed.value) catch return error.BadPayload;
     var wins: [2]quota.Window = undefined;
@@ -401,6 +407,26 @@ pub fn isPeak(now: i64) bool {
 
 const Reply = struct { status: u16, body: []const u8 };
 
+/// The last non-200 HTTP status, so the CLI can say which one.
+var last_status: u16 = 0;
+/// The API's own error code and message (printable ASCII only, truncated) from
+/// the last refused response, so the CLI can say why. Never holds the key: the
+/// response is the server's text, not ours.
+var last_code: i64 = 0;
+var last_msg_buf: [96]u8 = undefined;
+var last_msg: []const u8 = "";
+
+fn noteApiError(code: ?f64, msg: ?[]const u8) void {
+    last_code = if (code) |c| (if (c > -1e9 and c < 1e9) @intFromFloat(c) else 0) else 0;
+    var n: usize = 0;
+    for (msg orelse "") |c| {
+        if (n == last_msg_buf.len) break;
+        last_msg_buf[n] = if (c >= 0x20 and c < 0x7f) c else '?';
+        n += 1;
+    }
+    last_msg = last_msg_buf[0..n];
+}
+
 fn fetch(a: Allocator, io: Io, key: []const u8, timeout_ms: i64) anyerror![]const u8 {
     const Result = union(enum) { get: anyerror!Reply, timeout: Io.Cancelable!void };
     var buffer: [2]Result = undefined;
@@ -415,7 +441,10 @@ fn fetch(a: Allocator, io: Io, key: []const u8, timeout_ms: i64) anyerror![]cons
             return error.Timeout;
         },
     };
-    if (reply.status != 200) return error.ApiFailed;
+    if (reply.status != 200) {
+        last_status = reply.status;
+        return error.ApiFailed;
+    }
     if (reply.body.len == 0 or reply.body.len > 1 << 20) return error.BadPayload;
     return reply.body;
 }
@@ -430,24 +459,25 @@ fn doGet(a: Allocator, io: Io, key: []const u8) !Reply {
     const uri = try std.Uri.parse(endpoint);
     var out: Io.Writer.Allocating = .init(a);
     // The header outlives the call: the options only borrow it.
-    const privileged = [_]std.http.Header{.{ .name = "Authorization", .value = key }};
-    const res = try client.fetch(fetchOptions(&out.writer, uri, &privileged));
+    const auth = [_]std.http.Header{.{ .name = "Authorization", .value = key }};
+    const res = try client.fetch(fetchOptions(&out.writer, uri, &auth));
     return .{ .status = @intFromEnum(res.status), .body = out.written() };
 }
 
 /// The fetch's options, split out as a pure builder so a test can pin the
-/// security posture: the key rides only in the caller's `privileged_headers` -
-/// the one set std.http strips when a redirect leaves the host - and redirects
-/// are not followed at all, so a 3xx is a plain non-200 (`ApiFailed`) and the
-/// key can never be replayed to another host.
-fn fetchOptions(writer: *Io.Writer, uri: std.Uri, privileged: []const std.http.Header) std.http.Client.FetchOptions {
+/// security posture: redirects are not followed at all, so a 3xx is a plain
+/// non-200 (`ApiFailed`) and the key can never be replayed to another host.
+/// The key rides in `extra_headers` because std.http (0.17) never writes
+/// `privileged_headers` to the wire; with no redirect handling the two sets
+/// behave the same, so nothing is lost by it.
+fn fetchOptions(writer: *Io.Writer, uri: std.Uri, auth: []const std.http.Header) std.http.Client.FetchOptions {
     return .{
         .response_writer = writer,
         .location = .{ .uri = uri },
         .method = .GET,
         .redirect_behavior = .unhandled,
-        .extra_headers = &.{},
-        .privileged_headers = privileged,
+        .extra_headers = auth,
+        .privileged_headers = &.{},
     };
 }
 
@@ -685,16 +715,17 @@ test "a fresh attempt stamp stands the fetch down; no minimum always fetches" {
     try std.testing.expectEqual(@as(usize, 1), fetch_calls);
 }
 
-test "the fetch pins the key to privileged headers and follows no redirect" {
+test "the fetch sends the key in a header std.http writes and follows no redirect" {
     var writer: Io.Writer = undefined;
     const uri: std.Uri = undefined;
-    const privileged = [_]std.http.Header{.{ .name = "Authorization", .value = "sk-zai-test-key" }};
-    const opts = fetchOptions(&writer, uri, &privileged);
-    try std.testing.expectEqual(@as(usize, 0), opts.extra_headers.len);
+    const auth = [_]std.http.Header{.{ .name = "Authorization", .value = "sk-zai-test-key" }};
+    const opts = fetchOptions(&writer, uri, &auth);
+    // std.http never sends privileged_headers; a key there is a key not sent.
+    try std.testing.expectEqual(@as(usize, 0), opts.privileged_headers.len);
     // The very slice the caller built, not a copy that could drift.
-    try std.testing.expectEqual(privileged[0].name.ptr, opts.privileged_headers[0].name.ptr);
-    try std.testing.expectEqualStrings("Authorization", opts.privileged_headers[0].name);
-    try std.testing.expectEqualStrings("sk-zai-test-key", opts.privileged_headers[0].value);
+    try std.testing.expectEqual(auth[0].name.ptr, opts.extra_headers[0].name.ptr);
+    try std.testing.expectEqualStrings("Authorization", opts.extra_headers[0].name);
+    try std.testing.expectEqualStrings("sk-zai-test-key", opts.extra_headers[0].value);
     const redirects = opts.redirect_behavior;
     try std.testing.expectEqual(@as(@TypeOf(redirects), .unhandled), redirects);
 }
