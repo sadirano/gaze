@@ -7,6 +7,7 @@ const agy_quota = @import("agy_quota.zig");
 const zai_quota = @import("zai_quota.zig");
 const pace_mod = @import("pace.zig");
 const quota = @import("quota.zig");
+const sources_mod = @import("sources.zig");
 
 pub const usage =
     \\gaze quota - every agent's 5h and weekly quota, and whether the weekly will get used.
@@ -23,6 +24,11 @@ pub const usage =
     \\  gaze quota --refresh       refresh Agy and Z AI quota before reporting
     \\  gaze quota --no-refresh    skip the automatic refreshes (read logs only)
     \\  gaze quota --hours 16      active hours per day (default 24 or QUOTA_ACTIVE_HOURS)
+    \\  gaze quota --sources claude,zai  only these tools (default GAZE_SOURCES, else auto)
+    \\GAZE_SOURCES=<tool,...>      the tools you use, from claude, codex, agy, zai. Unset is
+    \\                             auto: a tool with no samples is left out and Agy is not
+    \\                             refreshed until quota-agy.log exists. A listed tool shows
+    \\                             even with no samples, so a broken one is visible.
     \\QUOTA_PLAN_<TOOL>=<days>d:<pct>  reach pct% of the weekly by day N, then pace the rest to the reset (e.g. QUOTA_PLAN_CODEX=4.5d:90)
     \\  -h, --help, --agent        this text
     \\
@@ -552,6 +558,7 @@ fn outputTable(a: Allocator, io: Io, now: i64, hours: f64, buckets: []const Buck
     const offset = localOffset();
     const header = try std.fmt.allocPrint(a, "quota  {s}  active {d}h/day", .{ try fmtAt(a, now, offset), hours });
     try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "{s}\n", .{try colorize(a, color, "1", header)}));
+    if (buckets.len == 0) try Io.File.stdout().writeStreamingAll(io, "\nno tool has sampled quota yet; list the ones you use in GAZE_SOURCES to see them anyway\n");
     for (buckets) |bucket| {
         switch (bucket) {
             .unsampled => |u| {
@@ -612,17 +619,29 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         try Io.File.stderr().writeStreamingAll(io, msg);
         std.process.exit(2);
     }
+    var raw_sources: ?[]const u8 = env.get(sources_mod.env_name);
+    for (args, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--sources") and i + 1 < args.len) raw_sources = args[i + 1];
+        if (std.mem.startsWith(u8, arg, "--sources=")) raw_sources = arg[10..];
+    }
+    const sources = sources_mod.parse(a, raw_sources) catch {
+        const msg = try std.fmt.allocPrint(a, "quota: sources must be a comma list of claude, codex, agy, zai, got '{s}'\n", .{raw_sources.?});
+        try Io.File.stderr().writeStreamingAll(io, msg);
+        std.process.exit(2);
+    };
     const now_override = env.get("GAZE_QUOTA_NOW");
     var now = if (now_override) |raw| std.fmt.parseInt(i64, raw, 10) catch cache.nowSeconds(io) else cache.nowSeconds(io);
     const offset = localOffset();
     const base = try quota.stateDir(a, env);
     const force_refresh = contains(args, "--refresh");
     const no_refresh = contains(args, "--no-refresh");
-    if (!no_refresh and (force_refresh or now_override == null)) {
+    if (!no_refresh and sources.allows("agy") and (force_refresh or now_override == null)) {
         const agy_path = try std.fs.path.join(a, &.{ base, "quota-agy.log" });
         const last_ts = quota.lastLogTime(io, agy_path);
         const stale = last_ts == null or (now - last_ts.?) >= auto_refresh_age_s;
-        if (force_refresh or stale) {
+        // Auto spawns Agy only for someone who has used it: no log, no Agy.
+        const wanted = !sources.isAuto() or last_ts != null or force_refresh;
+        if (wanted and (force_refresh or stale)) {
             agy_quota.refresh(a, io, env, .{ .directory = base }) catch |err| {
                 var err_buf: [256]u8 = undefined;
                 const msg = std.fmt.bufPrint(&err_buf, "quota: agy refresh failed ({s}); using cached log\n", .{@errorName(err)}) catch "";
@@ -633,7 +652,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     }
     // Z AI is opt-in by key: without one nothing is fetched and its bucket is
     // absent, leaving the other sources' output unchanged.
-    const zai_keyed = zai_quota.hasKey(a, io, env);
+    const zai_keyed = sources.allows("zai") and zai_quota.hasKey(a, io, env);
     if (!no_refresh and zai_keyed and (force_refresh or now_override == null)) {
         const zai_path = try std.fs.path.join(a, &.{ base, zai_quota.log_name });
         const zai_last = quota.lastLogTime(io, zai_path);
@@ -659,7 +678,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const agy = try readLog(a, io, base, "agy");
     const zai = if (zai_keyed) try readLog(a, io, base, zai_quota.source) else &.{};
     var spec_list: std.ArrayList(Spec) = .empty;
-    for (specs) |spec| try spec_list.append(a, spec);
+    for (specs) |spec| if (sources.allows(spec.tool)) try spec_list.append(a, spec);
     // Z AI is a standard bucket like the rest; only its id, name and ratio
     // default wait on the plan level the last successful fetch left behind.
     if (zai_keyed) try spec_list.append(a, try zaiSpec(a, zai_quota.readLevel(a, io, base), zai_quota.isPeak(now)));
@@ -673,9 +692,9 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             try Io.File.stderr().writeStreamingAll(io, try std.fmt.allocPrint(a, "quota: {s} must look like 4.5d:90, got '{s}'\n", .{ key, raw.? }));
             std.process.exit(2);
         }
-        try buckets.append(a, try measureWithPlan(a, rows, spec, now, hours, if (hours >= 24) 60 else 85, offset, plan));
+        try appendShown(a, &buckets, sources, try measureWithPlan(a, rows, spec, now, hours, if (hours >= 24) 60 else 85, offset, plan));
     }
-    for (weekly_specs) |spec| try buckets.append(a, measureWeekly(if (std.mem.eql(u8, spec.tool, "agy")) agy else &.{}, spec, now, offset));
+    for (weekly_specs) |spec| if (sources.allows(spec.tool)) try appendShown(a, &buckets, sources, measureWeekly(if (std.mem.eql(u8, spec.tool, "agy")) agy else &.{}, spec, now, offset));
     const list = try buckets.toOwnedSlice(a);
     for (args) |arg| if (std.mem.eql(u8, arg, "--json")) {
         try outputJson(a, io, now, hours, list);
@@ -689,6 +708,13 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const color = !no_color and !contains(args, "--no-color") and (Io.File.stdout().isTty(io) catch false);
     try outputTable(a, io, now, hours, list, color);
 }
+/// Auto leaves out a bucket that never sampled: a tool this person does not
+/// use. An explicit list keeps it, so a configured source that broke shows.
+fn appendShown(a: Allocator, buckets: *std.ArrayList(Bucket), sources: sources_mod.Sources, b: Bucket) !void {
+    if (sources.isAuto() and b == .unsampled) return;
+    try buckets.append(a, b);
+}
+
 pub fn planKey(a: Allocator, tool: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "QUOTA_PLAN_{s}", .{try std.ascii.allocUpperString(a, tool)});
 }
@@ -1064,4 +1090,17 @@ test "learnRatio ignores rows with an absent reset" {
     const ratio = try learnRatio(std.testing.allocator, rows, zai_5h_idx, zai_7d_idx);
     try std.testing.expectEqual(@as(usize, 3), ratio.windows);
     try std.testing.expectApproxEqAbs(@as(f64, 0.2), ratio.value.?, 0.00001);
+}
+
+test "auto drops a never-sampled bucket; an explicit list keeps it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none: Bucket = .{ .unsampled = .{ .id = "codex/codex", .name = "Codex" } };
+    var auto_list: std.ArrayList(Bucket) = .empty;
+    try appendShown(a, &auto_list, .{}, none);
+    try std.testing.expectEqual(@as(usize, 0), auto_list.items.len);
+    var listed: std.ArrayList(Bucket) = .empty;
+    try appendShown(a, &listed, try sources_mod.parse(a, "codex"), none);
+    try std.testing.expectEqual(@as(usize, 1), listed.items.len);
 }

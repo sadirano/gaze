@@ -152,7 +152,10 @@ least 5 minutes old (`--refresh` forces it), and Z AI via `zai_quota.zig` under
 the same rule when a key is configured - without one its bucket is absent.
 It computes the remaining 5h windows, learns weekly cost
 per 5h point from log history, and prints a table, `--brief`, or `--json`.
-`--hours` adjusts active time per day. `GAZE_QUOTA_NOW` overrides the clock for
+`--hours` adjusts active time per day. `GAZE_SOURCES` (or `--sources`, on the
+report and the status line alike, parsed by `sources.zig`) lists the tools a
+person uses; unset is auto, which hides a never-sampled bucket and spawns Agy
+only once `quota-agy.log` exists, while a listed tool shows even unsampled. `GAZE_QUOTA_NOW` overrides the clock for
 tests. Missing logs appear as unsampled buckets; this command is never called
 from the status-line render path (its log parser and ratio learner are, through
 `pace.zig`, behind the pace cache).

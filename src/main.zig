@@ -25,6 +25,7 @@ const zai_quota = @import("zai_quota.zig");
 const quota_report = @import("quota_report.zig");
 const codex_peek = @import("codex_peek.zig");
 const peers_mod = @import("peers.zig");
+const sources_mod = @import("sources.zig");
 const pace = @import("pace.zig");
 const build_options = @import("build_options");
 
@@ -58,6 +59,9 @@ const usage =
     \\  --source <name>        file the quota samples under this tool's name
     \\                         instead of the one inferred from the payload
     \\  --no-peers             do not show how much the other tools have used
+    \\  --sources <list>       only these tools as peers, a comma list of claude,
+    \\                         codex, agy, zai (default GAZE_SOURCES, else every
+    \\                         tool with a quota log)
     \\  --peer-pace            also show each other tool's weekly pace glyph
     \\                         (off by default; GAZE_PEER_PACE=1 turns it on)
     \\  --codex-ttl <seconds>  how often to re-read Codex's transcripts
@@ -159,6 +163,9 @@ const Config = struct {
     /// Also show each peer's weekly pace glyph. Opt-in: it costs a log tail
     /// read per peer, and the peers are meant to stay a glance by default.
     peer_pace: bool = false,
+    /// Which tools this person uses (GAZE_SOURCES, --sources). Auto shows
+    /// every peer that has a log; a list shows only the listed ones.
+    sources: sources_mod.Sources = .{},
     /// With hoot on, minutes before the prompt cache expires to hoot about it.
     cache_warn_min: u32 = 10,
     codex_ttl_s: u32 = default_codex_ttl_s,
@@ -243,11 +250,12 @@ fn parseArgs(
     if (envTtl(env, "GAZE_CACHE_WARN")) |n| cfg.cache_warn_min = n;
     if (env.get("GAZE_HOOT")) |v| cfg.check_hoot = std.mem.eql(u8, std.mem.trim(u8, v, " \t"), "1");
     if (env.get("GAZE_PEER_PACE")) |v| cfg.peer_pace = std.mem.eql(u8, std.mem.trim(u8, v, " \t"), "1");
+    // A malformed GAZE_SOURCES degrades to auto: the line never errors on env.
+    cfg.sources = sources_mod.parse(arena, env.get(sources_mod.env_name)) catch .{};
     if (env.get("GAZE_SOURCE")) |s| {
         const t = std.mem.trim(u8, s, " \t");
         if (t.len > 0) cfg.source = t;
     }
-    _ = arena;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -303,6 +311,10 @@ fn parseArgs(
         }
         if (try valueFlag(args, &i, "--source")) |s| {
             cfg.source = s;
+            continue;
+        }
+        if (try valueFlag(args, &i, "--sources")) |s| {
+            cfg.sources = try sources_mod.parse(arena, s);
             continue;
         }
         return error.UnknownFlag;
@@ -509,7 +521,7 @@ fn render(
         // It writes its limits into its session transcripts, though, so keeping
         // the log current costs a file read rather than a request. That is a
         // quota log write, so --no-quota-log stops it too.
-        if (cfg.quota_log and !std.mem.eql(u8, source, "codex")) {
+        if (cfg.quota_log and cfg.sources.allows("codex") and !std.mem.eql(u8, source, "codex")) {
             if (codexHome(env)) |home| {
                 codex_peek.refresh(arena, io, home, quota_dir, tmpDir(env), cfg.codex_ttl_s, now);
             }
@@ -519,6 +531,7 @@ fn render(
         var shown = false;
         for (peers_mod.known) |peer| {
             if (std.mem.eql(u8, peer.source, source)) continue;
+            if (!cfg.sources.allows(peer.source)) continue;
             const level = peers_mod.read(arena, io, quota_dir, peer.source, now) orelse continue;
             if (!shown) try line.seg();
             try line.color("90", try std.fmt.allocPrint(arena, "{s}{s}{s}{s}{d}%", .{
@@ -1072,6 +1085,7 @@ test {
     _ = pace;
     _ = codex_peek;
     _ = peers_mod;
+    _ = sources_mod;
     _ = cache;
     _ = git;
     _ = quota_mod;
@@ -1096,6 +1110,21 @@ test "peer pace is opt-in" {
     try std.testing.expect((try parseArgs(a.allocator(), &.{"--peer-pace"}, &env)).?.peer_pace);
     try env.put("GAZE_PEER_PACE", "1");
     try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env)).?.peer_pace);
+}
+
+test "sources come from GAZE_SOURCES, --sources wins, a bad env degrades to auto" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    var env: std.process.Environ.Map = .init(a.allocator());
+    try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env)).?.sources.isAuto());
+    try env.put("GAZE_SOURCES", "claude,zai");
+    const from_env = (try parseArgs(a.allocator(), &.{}, &env)).?.sources;
+    try std.testing.expect(from_env.allows("zai") and !from_env.allows("codex"));
+    const from_flag = (try parseArgs(a.allocator(), &.{ "--sources", "codex" }, &env)).?.sources;
+    try std.testing.expect(from_flag.allows("codex") and !from_flag.allows("zai"));
+    try std.testing.expectError(error.UnknownSource, parseArgs(a.allocator(), &.{ "--sources", "gpt" }, &env));
+    try env.put("GAZE_SOURCES", "gpt");
+    try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env)).?.sources.isAuto());
 }
 
 test "tmpDir treats an empty TEMP as unset" {
