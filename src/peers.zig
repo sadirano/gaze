@@ -34,7 +34,19 @@ pub const known = [_]Peer{
     .{ .source = "claude", .tag = "C" },
     .{ .source = "agy", .tag = "A" },
     .{ .source = "codex", .tag = "X" },
+    .{ .source = "zai", .tag = "Z" },
 };
+
+/// The peers to render, in order: `known` when `list` is null (auto), else
+/// the listed sources in the order the person listed them.
+pub fn ordered(arena: std.mem.Allocator, list: ?[]const []const u8) []const Peer {
+    const names = list orelse return &known;
+    var out: std.ArrayList(Peer) = .empty;
+    for (names) |name| for (known) |p| {
+        if (std.mem.eql(u8, p.source, name)) out.append(arena, p) catch return &known;
+    };
+    return out.items;
+}
 
 /// The letter for an allowance within a peer, so `A` becomes `Ag` or `Ac`.
 ///
@@ -45,6 +57,8 @@ pub const known = [_]Peer{
 /// letter, which keeps a new bucket readable without a code change.
 pub fn groupTag(group: []const u8) []const u8 {
     if (group.len == 0) return "";
+    // Z AI's windows are `zai-5h`/`zai-7d`: one allowance, so no letter.
+    if (std.mem.eql(u8, group, "zai")) return "";
     if (std.mem.eql(u8, group, "gemini")) return "g";
     if (std.mem.eql(u8, group, "3p")) return "c";
     if (std.mem.eql(u8, group, "gemini-argon-wtu")) return "a";
@@ -315,4 +329,16 @@ test "groupTag names the door in one letter" {
     // An unknown bucket stays readable without anyone editing this table.
     try std.testing.expectEqualStrings("o", groupTag("opus-tier"));
     try std.testing.expectEqualStrings("p", groupTag("4pro"));
+}
+
+test "ordered keeps known order on auto and the listed order otherwise" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(known.len, ordered(arena.allocator(), null).len);
+    const list = [_][]const u8{ "zai", "claude" };
+    const got = ordered(arena.allocator(), &list);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("Z", got[0].tag);
+    try std.testing.expectEqualStrings("C", got[1].tag);
+    try std.testing.expectEqualStrings("", groupTag("zai"));
 }

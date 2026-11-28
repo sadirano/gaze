@@ -59,8 +59,9 @@ const usage =
     \\  --source <name>        file the quota samples under this tool's name
     \\                         instead of the one inferred from the payload
     \\  --no-peers             do not show how much the other tools have used
-    \\  --sources <list>       only these tools as peers, a comma list of claude,
-    \\                         codex, agy, zai (default GAZE_SOURCES, else every
+    \\  --sources <list>       only these tools as peers, in this order, a comma
+    \\                         list of claude, codex, agy, zai (default
+    \\                         GAZE_LINE_SOURCES, else GAZE_SOURCES, else every
     \\                         tool with a quota log)
     \\  --peer-pace            also show each other tool's weekly pace glyph
     \\                         (off by default; GAZE_PEER_PACE=1 turns it on)
@@ -163,8 +164,9 @@ const Config = struct {
     /// Also show each peer's weekly pace glyph. Opt-in: it costs a log tail
     /// read per peer, and the peers are meant to stay a glance by default.
     peer_pace: bool = false,
-    /// Which tools this person uses (GAZE_SOURCES, --sources). Auto shows
-    /// every peer that has a log; a list shows only the listed ones.
+    /// Which tools the line shows (--sources, else GAZE_LINE_SOURCES, else
+    /// GAZE_SOURCES). Auto shows every peer that has a log; a list shows only
+    /// the listed ones, in its order.
     sources: sources_mod.Sources = .{},
     /// With hoot on, minutes before the prompt cache expires to hoot about it.
     cache_warn_min: u32 = 10,
@@ -251,7 +253,8 @@ fn parseArgs(
     if (env.get("GAZE_HOOT")) |v| cfg.check_hoot = std.mem.eql(u8, std.mem.trim(u8, v, " \t"), "1");
     if (env.get("GAZE_PEER_PACE")) |v| cfg.peer_pace = std.mem.eql(u8, std.mem.trim(u8, v, " \t"), "1");
     // A malformed GAZE_SOURCES degrades to auto: the line never errors on env.
-    cfg.sources = sources_mod.parse(arena, env.get(sources_mod.env_name)) catch .{};
+    // The line has its own list; without one it follows the report's.
+    cfg.sources = sources_mod.parse(arena, env.get(sources_mod.line_env_name) orelse env.get(sources_mod.env_name)) catch .{};
     if (env.get("GAZE_SOURCE")) |s| {
         const t = std.mem.trim(u8, s, " \t");
         if (t.len > 0) cfg.source = t;
@@ -529,9 +532,8 @@ fn render(
         // One segment for all of them, single letters, joined tight: this shares
         // a line with everything else and is meant to be glanced at, not read.
         var shown = false;
-        for (peers_mod.known) |peer| {
+        for (peers_mod.ordered(arena, cfg.sources.list)) |peer| {
             if (std.mem.eql(u8, peer.source, source)) continue;
-            if (!cfg.sources.allows(peer.source)) continue;
             const level = peers_mod.read(arena, io, quota_dir, peer.source, now) orelse continue;
             if (!shown) try line.seg();
             try line.color("90", try std.fmt.allocPrint(arena, "{s}{s}{s}{s}{d}%", .{
@@ -1125,6 +1127,18 @@ test "sources come from GAZE_SOURCES, --sources wins, a bad env degrades to auto
     try std.testing.expectError(error.UnknownSource, parseArgs(a.allocator(), &.{ "--sources", "gpt" }, &env));
     try env.put("GAZE_SOURCES", "gpt");
     try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env)).?.sources.isAuto());
+}
+
+test "the line's own GAZE_LINE_SOURCES beats GAZE_SOURCES, and --sources beats both" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    var env: std.process.Environ.Map = .init(a.allocator());
+    try env.put("GAZE_SOURCES", "claude,codex,agy,zai");
+    try env.put("GAZE_LINE_SOURCES", "zai,codex");
+    const line = (try parseArgs(a.allocator(), &.{}, &env)).?.sources;
+    try std.testing.expect(line.allows("zai") and line.allows("codex") and !line.allows("agy"));
+    const flag = (try parseArgs(a.allocator(), &.{ "--sources", "agy" }, &env)).?.sources;
+    try std.testing.expect(flag.allows("agy") and !flag.allows("zai"));
 }
 
 test "tmpDir treats an empty TEMP as unset" {

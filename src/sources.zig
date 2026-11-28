@@ -6,6 +6,9 @@ const Allocator = std.mem.Allocator;
 
 pub const known = [_][]const u8{ "claude", "codex", "agy", "zai" };
 pub const env_name = "GAZE_SOURCES";
+/// The status line's own list, for a line that shows fewer tools than the
+/// report. Unset falls back to `env_name`.
+pub const line_env_name = "GAZE_LINE_SOURCES";
 
 pub const Sources = struct {
     /// Null is auto. Otherwise the listed tools, each one of `known`.
