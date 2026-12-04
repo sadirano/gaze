@@ -376,6 +376,10 @@ fn measureWeekly(rows: Rows, spec: WeeklySpec, now: i64, offset: i64) Bucket {
         if (rows[i].fields[spec.weekly]) |w| break .{ rows[i], w };
     } else return .{ .unsampled = .{ .id = spec.id, .name = spec.name } };
     const stale = w.reset <= now;
+    // Past its reset with newer samples that no longer carry it: the source
+    // retired the bucket (Antigravity dropped gemini-argon-wtu), so stop
+    // showing a frozen reading as a live allowance.
+    if (stale and i + 1 < rows.len) return .{ .unsampled = .{ .id = spec.id, .name = spec.name } };
     const reset = if (stale) w.reset + week * @as(i64, @intFromFloat(@ceil(@as(f64, @floatFromInt(now - w.reset)) / @as(f64, @floatFromInt(week)) + 1e-9))) else w.reset;
     const profile = if (@import("builtin").os.tag == .windows) pace_mod.learnProfile(rows, now, offset) else pace_mod.Profile.wall;
     const total = profile.active(offset, reset - week, reset);
@@ -873,10 +877,12 @@ test "a weekly-only allowance reports level, reset and the even burn" {
     try std.testing.expectEqual(@as(?i64, 604800), o.weekly.resets_at);
     try std.testing.expectEqual(@as(i64, 302400 - 1000), o.sample_age_s);
     try std.testing.expectApproxEqAbs(@as(f64, 50), o.expected.?, 0.05);
-    const reset = measureWeekly(rows, weekly_specs[0], 604800 + 10, 0).weekly_only;
+    const reset = measureWeekly(rows[0..1], weekly_specs[0], 604800 + 10, 0).weekly_only;
     try std.testing.expectEqual(@as(i64, 0), reset.weekly.used);
     try std.testing.expectEqual(@as(?f64, null), reset.expected);
     try std.testing.expect(measureWeekly(rows[1..], weekly_specs[0], 302400, 0) == .unsampled);
+    // Newer samples without the field and its reset passed: retired, not shown.
+    try std.testing.expect(measureWeekly(rows, weekly_specs[0], 604800 + 10, 0) == .unsampled);
 }
 
 test "parseLine keeps the zai windows in their own fields" {
