@@ -172,10 +172,6 @@ link SQLite or call this executable on a render. The schema starts at version
 `src/db.zig`. Bump `rule_version` whenever `parseLine` or
 `quota.reconcileWindow` changes meaning, so the next sync rebuilds the index.
 
-A weekly-only allowance (Agy's `gemini-argon-wtu-weekly`) goes in
-`weekly_specs`, not `specs`: with no 5h window there is no block or ratio, so
-the report shows its level, reset and even burn, and no pace glyph.
-
 ## Pace glyphs
 
 `QUOTA_PLAN_<TOOL>=<days>d:<pct>` sets a weekly target for Claude, Codex, or

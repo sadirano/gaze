@@ -8,7 +8,8 @@ const quota = @import("quota.zig");
 
 /// 5: `report.parseLine` now keeps fields the log wrote without an `@reset`
 /// half (Z AI's idle windows), so rows indexed before that lack them.
-pub const rule_version: i64 = 5;
+/// 6: `report.names` dropped the retired Agy weekly-only bucket.
+pub const rule_version: i64 = 6;
 pub const schema_version: i64 = 1;
 const max_line = 4096;
 const chunk_size = 64 * 1024;

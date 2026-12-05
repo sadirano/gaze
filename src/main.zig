@@ -1326,15 +1326,15 @@ test "collectQuota inverts Antigravity's remaining fraction" {
     try std.testing.expectEqual(@as(i64, 1790000000), q.windows[0].reset);
 }
 
-test "collectQuota omits an Argon weekly reading after its reset" {
+test "collectQuota omits a weekly reading after its reset" {
     var a = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer a.deinit();
     var buf: [quota_mod.max_windows]quota_mod.Window = undefined;
-    const json = "{\"quota\":{\"gemini-argon-wtu-weekly\":{\"remaining_fraction\":0,\"reset_time\":2000}}}";
+    const json = "{\"quota\":{\"gemini-weekly\":{\"remaining_fraction\":0,\"reset_time\":2000}}}";
     const before = try testQuota(a.allocator(), json, &buf, 1999);
     try std.testing.expectEqual(@as(i64, 100), before.windows[0].pct);
     const after = try testQuota(a.allocator(), json, &buf, 2000);
-    try std.testing.expectEqualStrings("gemini-argon-wtu-weekly", after.windows[0].name);
+    try std.testing.expectEqualStrings("gemini-weekly", after.windows[0].name);
     try std.testing.expectEqual(quota_mod.absent, after.windows[0].pct);
     var line_buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings("2000\n", try quota_mod.formatLine(&line_buf, .{ .now = 2000, .source = after.source, .windows = after.windows }));
@@ -1432,13 +1432,13 @@ test "render collapses a mixed-separator alias but keeps a sibling path" {
     try std.testing.expect(std.mem.indexOf(u8, sibling, "c:/proj/owl-extra/src") != null);
 }
 
-test "render omits an expired Argon weekly percentage" {
+test "render omits an expired weekly percentage" {
     var a = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer a.deinit();
     var env: std.process.Environ.Map = .init(a.allocator());
-    const out = try testRender(a.allocator(), "{\"quota\":{\"gemini-argon-wtu-weekly\":{\"remaining_fraction\":0,\"reset_time\":2000}}}", &env);
+    const out = try testRender(a.allocator(), "{\"quota\":{\"gemini-weekly\":{\"remaining_fraction\":0,\"reset_time\":2000}}}", &env);
     try std.testing.expect(std.mem.indexOf(u8, out, "100%") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "argon") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "gemini") == null);
 }
 
 test "render gates the prompt-cache countdown on observed boolean state and valid expiry" {
