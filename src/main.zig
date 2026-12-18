@@ -643,6 +643,15 @@ pub const Quota = struct {
 /// A Claude window whose percentage is missing is still returned, so that a lone
 /// number is never mistaken for the other window; `quota_mod` drops it from the
 /// log, where an omitted field is already the signal.
+/// Allowances gaze drops on collection, so no log, line or report shows them.
+/// Antigravity's `3p` tier (third-party models) is not one the owner uses.
+const ignored_groups = [_][]const u8{"3p"};
+
+fn ignoredGroup(group: []const u8) bool {
+    for (ignored_groups) |g| if (std.mem.eql(u8, g, group)) return true;
+    return false;
+}
+
 pub fn collectQuota(root: std.json.Value, buf: []quota_mod.Window, now: i64) Quota {
     const h5 = numAt(root, &.{ "rate_limits", "five_hour", "used_percentage" });
     const d7 = numAt(root, &.{ "rate_limits", "seven_day", "used_percentage" });
@@ -675,6 +684,7 @@ pub fn collectQuota(root: std.json.Value, buf: []quota_mod.Window, now: i64) Quo
                     break :blk (1.0 - remaining) * 100.0;
                 };
                 if (!std.math.isFinite(used) or used < 0 or used > 100) continue;
+                if (ignoredGroup(quota_mod.groupOf(e.key_ptr.*))) continue;
                 var reset = resetOr(numAt(e.value_ptr.*, &.{"reset_time"}));
                 // A countdown is as good as a timestamp once it is anchored, and
                 // the log only ever stores the absolute form.
@@ -1324,6 +1334,15 @@ test "collectQuota inverts Antigravity's remaining fraction" {
     // 0.73 left is 27 spent - the log only ever holds what is gone.
     try std.testing.expectEqual(@as(i64, 27), q.windows[0].pct);
     try std.testing.expectEqual(@as(i64, 1790000000), q.windows[0].reset);
+}
+
+test "collectQuota drops the Agy 3p tier" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    var buf: [quota_mod.max_windows]quota_mod.Window = undefined;
+    const q = try testQuota(a.allocator(), "{\"quota\":{\"3p-5h\":{\"remaining_fraction\":0.5},\"gemini-5h\":{\"remaining_fraction\":0.75}}}", &buf, 1000);
+    try std.testing.expectEqual(@as(usize, 1), q.windows.len);
+    try std.testing.expectEqualStrings("gemini-5h", q.windows[0].name);
 }
 
 test "collectQuota omits a weekly reading after its reset" {

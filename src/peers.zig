@@ -50,16 +50,13 @@ pub fn ordered(arena: std.mem.Allocator, list: ?[]const []const u8) []const Peer
 
 /// The letter for an allowance within a peer, so `A` becomes `Ag` or `Ac`.
 ///
-/// Antigravity's bucket ids name a billing tier rather than a model, so `3p`
-/// (third party) is the one you reach by setting a Claude model - which is why
-/// it renders `c` and not `3`. Anything unrecognised falls back to its first
+/// Antigravity's bucket ids name a billing tier rather than a model. Anything unrecognised falls back to its first
 /// letter, which keeps a new bucket readable without a code change.
 pub fn groupTag(group: []const u8) []const u8 {
     if (group.len == 0) return "";
     // Z AI's windows are `zai-5h`/`zai-7d`: one allowance, so no letter.
     if (std.mem.eql(u8, group, "zai")) return "";
     if (std.mem.eql(u8, group, "gemini")) return "g";
-    if (std.mem.eql(u8, group, "3p")) return "c";
     // Sliced out of a static string: returning the address of a local array
     // would hand back a pointer to a dead stack frame.
     const lower = "abcdefghijklmnopqrstuvwxyz";
@@ -320,8 +317,6 @@ test "parse ignores a window with no usable percentage" {
 
 test "groupTag names the door in one letter" {
     try std.testing.expectEqualStrings("g", groupTag("gemini"));
-    // `3p` is the tier you reach with a Claude model, so it reads as c, not 3.
-    try std.testing.expectEqualStrings("c", groupTag("3p"));
     try std.testing.expectEqualStrings("", groupTag(""));
     // An unknown bucket stays readable without anyone editing this table.
     try std.testing.expectEqualStrings("o", groupTag("opus-tier"));

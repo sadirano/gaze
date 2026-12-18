@@ -40,16 +40,15 @@ const five_h: i64 = 5 * 3600;
 const week: i64 = 7 * 86400;
 const auto_refresh_age_s: i64 = 300;
 const max_log: u64 = 64 * 1024 * 1024;
-pub const names = [_][]const u8{ "5h", "7d", "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly", zai_quota.win_5h, zai_quota.win_7d };
+pub const names = [_][]const u8{ "5h", "7d", "gemini-5h", "gemini-weekly", zai_quota.win_5h, zai_quota.win_7d };
 /// `names` is positional; these anchor the two Z AI windows at its end.
-const zai_5h_idx = 6;
-const zai_7d_idx = 7;
+const zai_5h_idx = 4;
+const zai_7d_idx = 5;
 pub const Spec = struct { tool: []const u8, short: usize, weekly: usize, id: []const u8, name: []const u8, fallback: f64, zai: ?ZaiMeta = null, tolerates_absent_reset: bool = false };
 pub const specs = [_]Spec{
     .{ .tool = "claude", .short = 0, .weekly = 1, .id = "claude/claude", .name = "Claude", .fallback = 0.125 },
     .{ .tool = "codex", .short = 0, .weekly = 1, .id = "codex/codex", .name = "Codex", .fallback = 0.15 },
     .{ .tool = "agy", .short = 2, .weekly = 3, .id = "agy/gemini", .name = "Agy gemini", .fallback = 0.17 },
-    .{ .tool = "agy", .short = 4, .weekly = 5, .id = "agy/3p", .name = "Agy 3p", .fallback = 0.34 },
 };
 const Point = quota.Reading;
 pub const Row = struct { ts: i64, fields: [names.len]?Point = @splat(null) };
@@ -829,9 +828,9 @@ test "parseLine rejects a resetless field for claude, codex and agy names" {
     // The optional reset exists for Z AI's idle windows only; every other
     // source's `name=pct` is malformed again, as before the zai windows (and
     // 3394044) had a reason to loosen it.
-    const row = parseLine("1000\t5h=10@9000\t7d=40\tgemini-5h=30\tgemini-weekly=30\t3p-5h=20\t3p-weekly=20").?;
+    const row = parseLine("1000\t5h=10@9000\t7d=40\tgemini-5h=30\tgemini-weekly=30").?;
     try std.testing.expectEqual(@as(i64, 10), row.fields[0].?.pct);
-    for ([_]?Point{ row.fields[1], row.fields[2], row.fields[3], row.fields[4], row.fields[5] }) |f| {
+    for ([_]?Point{ row.fields[1], row.fields[2], row.fields[3] }) |f| {
         try std.testing.expect(f == null);
     }
     // The zai names keep a resetless reading while the valid zai field of the
