@@ -47,6 +47,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/quota.zig` | appends each source's quota samples to its own durable log, deduped, under a lock on the state file |
 | `src/codex_quota.zig` | `gaze codex-quota`: the JSON-RPC collector. Never on the render path |
 | `src/agy_quota.zig` | `gaze agy-quota`: launches a hidden Agy session until its statusLine emits quota. Never on the render path |
+| `src/fullscreen.zig` | Whether a fullscreen app has focus; gates the automatic Agy refresh. Lazy-loads user32/shell32 |
 | `src/zai_quota.zig` | `gaze zai-quota`: fetches the Z AI credit-usage endpoint. Never on the render path |
 | `src/codex_peek.zig` | Codex's limits, read from its session transcripts. Cached |
 | `src/peers.zig` | the other sources' levels, read from their logs |
@@ -148,8 +149,11 @@ Before adding a third tool, look for what it already writes to disk. gaze reads
 `gaze quota` is an explicit report over each source's own
 `quota-<source>.log`. When `GAZE_QUOTA_NOW` is unset and `--no-refresh` is not
 passed, it refreshes Agy via `agy_quota.zig` if `quota-agy.log` is missing or at
-least 5 minutes old (`--refresh` forces it), and Z AI via `zai_quota.zig` under
-the same rule when a key is configured - without one its bucket is absent.
+least an hour old and no fullscreen app has focus (`fullscreen.zig`; `--refresh`
+forces it). The Agy session's self-updater opens its own console, which Windows
+Terminal turns into a visible window that takes focus, and no spawn flag or hidden
+desktop stops that handoff. Z AI refreshes via `zai_quota.zig` when the log is at
+least 5 minutes old and a key is configured - without one its bucket is absent.
 It computes the remaining 5h windows, learns weekly cost
 per 5h point from log history, and prints a table, `--brief`, or `--json`.
 `--hours` adjusts active time per day. `GAZE_SOURCES` (or `--sources`, on the

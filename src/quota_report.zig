@@ -4,6 +4,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cache = @import("cache.zig");
 const agy_quota = @import("agy_quota.zig");
+const fullscreen = @import("fullscreen.zig");
 const zai_quota = @import("zai_quota.zig");
 const pace_mod = @import("pace.zig");
 const quota = @import("quota.zig");
@@ -13,7 +14,8 @@ pub const usage =
     \\gaze quota - every agent's 5h and weekly quota, and whether the weekly will get used.
     \\
     \\Reads samples from quota-<tool>.log in GAZE_QUOTA_DIR (or the local gaze state directory).
-    \\Automatically refreshes Agy via a hidden session when quota-agy.log is older than 5 minutes.
+    \\Automatically refreshes Agy via a hidden session when quota-agy.log is older than an hour,
+    \\never while a fullscreen app (a game) has focus: Agy's self-updater can open a visible window.
     \\Z AI is refreshed the same way from its usage endpoint when a key is configured
     \\(%APPDATA%/sadirano/glm/key, else the ZAI_API_KEY credential nix stores); without
     \\one its bucket is absent, and with one it renders like every other source.
@@ -39,6 +41,10 @@ pub const usage =
 const five_h: i64 = 5 * 3600;
 const week: i64 = 7 * 86400;
 const auto_refresh_age_s: i64 = 300;
+/// An Agy session can surface a console window (its self-updater), so the
+/// automatic refresh is rare; `--refresh` and the status line Agy itself runs
+/// still record fresh samples.
+const agy_auto_refresh_age_s: i64 = 3600;
 const max_log: u64 = 64 * 1024 * 1024;
 pub const names = [_][]const u8{ "5h", "7d", "gemini-5h", "gemini-weekly", zai_quota.win_5h, zai_quota.win_7d };
 /// `names` is positional; these anchor the two Z AI windows at its end.
@@ -576,10 +582,11 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     if (!no_refresh and sources.allows("agy") and (force_refresh or now_override == null)) {
         const agy_path = try std.fs.path.join(a, &.{ base, "quota-agy.log" });
         const last_ts = quota.lastLogTime(io, agy_path);
-        const stale = last_ts == null or (now - last_ts.?) >= auto_refresh_age_s;
+        const stale = last_ts == null or (now - last_ts.?) >= agy_auto_refresh_age_s;
         // Auto spawns Agy only for someone who has used it: no log, no Agy.
         const wanted = !sources.isAuto() or last_ts != null or force_refresh;
-        if (wanted and (force_refresh or stale)) {
+        // Never automatically over a fullscreen game: the window would take its focus.
+        if (wanted and (force_refresh or (stale and !fullscreen.busy()))) {
             agy_quota.refresh(a, io, env, .{ .directory = base }) catch |err| {
                 var err_buf: [256]u8 = undefined;
                 const msg = std.fmt.bufPrint(&err_buf, "quota: agy refresh failed ({s}); using cached log\n", .{@errorName(err)}) catch "";
