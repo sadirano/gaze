@@ -17,7 +17,7 @@ pub const usage =
     \\Automatically refreshes Agy via a hidden session when quota-agy.log is older than an hour,
     \\never while a fullscreen app (a game) has focus: Agy's self-updater can open a visible window.
     \\Z AI is refreshed the same way from its usage endpoint when a key is configured
-    \\(%APPDATA%/sadirano/glm/key, else the ZAI_API_KEY credential nix stores); without
+    \\(the file GAZE_ZAI_KEY_FILE names, else the ZAI_API_KEY credential nix stores); without
     \\one its bucket is absent, and with one it renders like every other source.
     \\  gaze quota                 colored table
     \\  gaze quota --no-color      plain table (also with NO_COLOR or piped output)

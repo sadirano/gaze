@@ -38,8 +38,8 @@ pub const usage =
     \\  -h, --help           this text
     \\
     \\Fetches the Z AI (GLM coding plan) credit usage endpoint and writes
-    \\quota-zai.log through gaze's writer. The key comes from
-    \\%APPDATA%/sadirano/glm/key, else the ZAI_API_KEY credential nix stores;
+    \\quota-zai.log through gaze's writer. The key comes from the file named by
+    \\GAZE_ZAI_KEY_FILE, else the ZAI_API_KEY credential nix stores;
     \\without a key this fails and records nothing. A failed fetch (network,
     \\code != 200, success=false) records nothing either, so the last good
     \\sample stays in place. quota's automatic refresh uses a shorter deadline
@@ -326,9 +326,10 @@ pub fn resolveKey(a: Allocator, io: Io, env: *const std.process.Environ.Map) ?[]
     return null;
 }
 
+pub const key_file_env = "GAZE_ZAI_KEY_FILE";
+
 fn keyFromFile(a: Allocator, io: Io, env: *const std.process.Environ.Map) ?[]const u8 {
-    const base = quota.envSet(env, "APPDATA") orelse return null;
-    const path = std.fs.path.join(a, &.{ base, "sadirano", "glm", "key" }) catch return null;
+    const path = quota.envSet(env, key_file_env) orelse return null;
     const raw = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4096)) catch return null;
     const key = std.mem.trim(u8, raw, " \t\r\n");
     return if (key.len > 0) key else null;
@@ -637,7 +638,7 @@ test "the level file moves only after the record lands, and atomically" {
     try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, level_name ++ ".tmp", .{}));
 }
 
-test "keyFromFile reads the trimmed key file under APPDATA" {
+test "keyFromFile reads the trimmed file GAZE_ZAI_KEY_FILE names" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -646,16 +647,19 @@ test "keyFromFile reads the trimmed key file under APPDATA" {
     const io = std.testing.io;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = try tmpDirPath(&tmp, &path_buf, io);
-    const glm = try std.fs.path.join(a, &.{ dir, "sadirano", "glm" });
-    try Io.Dir.cwd().createDirPath(io, glm);
-    const key_path = try std.fs.path.join(a, &.{ glm, "key" });
+    const key_path = try std.fs.path.join(a, &.{ dir, "zai-key" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = key_path, .data = " sk-zai-test-key \r\n" });
 
     var env: std.process.Environ.Map = .init(a);
-    try env.put("APPDATA", dir);
-    var no_appdata: std.process.Environ.Map = .init(a);
+    try env.put(key_file_env, key_path);
     try std.testing.expectEqualStrings("sk-zai-test-key", keyFromFile(a, io, &env).?);
-    try std.testing.expect(keyFromFile(a, io, &no_appdata) == null);
+    // No setting, or one naming a missing file, is no key; APPDATA is not consulted.
+    var unset: std.process.Environ.Map = .init(a);
+    try unset.put("APPDATA", dir);
+    try std.testing.expect(keyFromFile(a, io, &unset) == null);
+    var missing: std.process.Environ.Map = .init(a);
+    try missing.put(key_file_env, try std.fs.path.join(a, &.{ dir, "absent" }));
+    try std.testing.expect(keyFromFile(a, io, &missing) == null);
 
     // An empty or whitespace-only file counts as no key.
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = key_path, .data = "" });
@@ -697,11 +701,10 @@ test "a fresh attempt stamp stands the fetch down; no minimum always fetches" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = try tmpDirPath(&tmp, &path_buf, io);
     // The key file, so key resolution succeeds without touching real state.
-    const glm = try std.fs.path.join(a, &.{ dir, "sadirano", "glm" });
-    try Io.Dir.cwd().createDirPath(io, glm);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ glm, "key" }), .data = "sk-zai-test-key" });
+    const key_path = try std.fs.path.join(a, &.{ dir, "zai-key" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = key_path, .data = "sk-zai-test-key" });
     var env: std.process.Environ.Map = .init(a);
-    try env.put("APPDATA", dir);
+    try env.put(key_file_env, key_path);
     // A log old enough to ask for a refresh, and an attempt stamp from just now.
     try tmp.dir.writeFile(io, .{ .sub_path = log_name, .data = "1000\t" ++ win_7d ++ "=1@9000\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = attempt_name, .data = "" });

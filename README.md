@@ -390,6 +390,13 @@ writes a fabricated zero. Nothing installs it as an autostart task.
 Run it from your normal user terminal: an agent sandbox may lack access to
 Codex's runtime even when it can read project files.
 
+### Z AI
+
+`gaze zai-quota` (and `gaze quota`'s automatic refresh) reads the GLM coding
+plan's usage endpoint. The key comes from the file `GAZE_ZAI_KEY_FILE` names,
+else the `ZAI_API_KEY` credential nix stores. Without a key the Z AI bucket is
+simply absent.
+
 ## Development
 
 ```

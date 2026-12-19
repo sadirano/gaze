@@ -124,7 +124,7 @@ the transcript `used_percent` - and that is the only thing that differs.
 
 Z AI writes nothing to disk, so there is nothing to peek: `zai_quota.zig` asks
 the vendor's usage endpoint directly (plan key from
-`%APPDATA%/sadirano/glm/key`, else the `ZAI_API_KEY` credential nix stores -
+the file `GAZE_ZAI_KEY_FILE` names, else the `ZAI_API_KEY` credential nix stores -
 never a shell). It runs only as the `zai-quota` collector or from `quota`'s
 refresh, with a 4 s deadline there and the empty `quota-zai.attempt`'s mtime
 holding a failed fetch to one try per 5 minutes; the render path still only
@@ -150,9 +150,8 @@ Before adding a third tool, look for what it already writes to disk. gaze reads
 `quota-<source>.log`. When `GAZE_QUOTA_NOW` is unset and `--no-refresh` is not
 passed, it refreshes Agy via `agy_quota.zig` if `quota-agy.log` is missing or at
 least an hour old and no fullscreen app has focus (`fullscreen.zig`; `--refresh`
-forces it). The Agy session's self-updater opens its own console, which Windows
-Terminal turns into a visible window that takes focus, and no spawn flag or hidden
-desktop stops that handoff. Z AI refreshes via `zai_quota.zig` when the log is at
+forces it): an Agy session can surface a console window that no spawn flag hides.
+Z AI refreshes via `zai_quota.zig` when the log is at
 least 5 minutes old and a key is configured - without one its bucket is absent.
 It computes the remaining 5h windows, learns weekly cost
 per 5h point from log history, and prints a table, `--brief`, or `--json`.
