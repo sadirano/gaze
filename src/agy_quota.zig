@@ -106,7 +106,7 @@ fn refreshUsing(a: Allocator, io: Io, env: *const std.process.Environ.Map, opts:
     const claimed = claimAttempt(a, io, directory, opts.min_attempt_age_s) catch |err|
         if (opts.min_attempt_age_s == null) true else return err;
     if (!claimed) return;
-    const raw = try asker(a, io, opts.agy, opts.timeout_ms);
+    const raw = try asker(a, io, env, opts.agy, opts.timeout_ms);
     return tryRecordUsage(a, io, directory, raw, cache.nowSeconds(io));
 }
 
@@ -269,9 +269,15 @@ fn tryRecordUsage(a: Allocator, io: Io, directory: []const u8, raw: []const u8, 
 
 /// `agy usage --json`'s stdout, or an error once `timeout_ms` has passed and
 /// the child has been killed. stderr is dropped: diagnostics never reach a log.
-fn ask(a: Allocator, io: Io, agy: []const u8, timeout_ms: i64) ![]const u8 {
+fn ask(a: Allocator, io: Io, env: *const std.process.Environ.Map, agy: []const u8, timeout_ms: i64) ![]const u8 {
+    // agy otherwise starts its background updater, a detached process whose
+    // `agy --version` child gets a fresh, visible console window.
+    var child_env = try env.clone(a);
+    defer child_env.deinit();
+    try child_env.put("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
     var child = try std.process.spawn(io, .{
         .argv = &.{ agy, "usage", "--json" },
+        .environ_map = &child_env,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -443,18 +449,20 @@ test "parseIsoUtc reads a zoned time, and only a real calendar date" {
 
 var ask_calls: usize = 0;
 
-fn countingAsk(a: Allocator, io: Io, agy: []const u8, timeout_ms: i64) anyerror![]const u8 {
+fn countingAsk(a: Allocator, io: Io, env: *const std.process.Environ.Map, agy: []const u8, timeout_ms: i64) anyerror![]const u8 {
     _ = a;
     _ = io;
+    _ = env;
     _ = agy;
     _ = timeout_ms;
     ask_calls += 1;
     return "not json";
 }
 
-fn neverAsk(a: Allocator, io: Io, agy: []const u8, timeout_ms: i64) anyerror![]const u8 {
+fn neverAsk(a: Allocator, io: Io, env: *const std.process.Environ.Map, agy: []const u8, timeout_ms: i64) anyerror![]const u8 {
     _ = a;
     _ = io;
+    _ = env;
     _ = agy;
     _ = timeout_ms;
     return error.UnexpectedAsk;
