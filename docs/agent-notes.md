@@ -46,8 +46,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/cache.zig` | `<unix seconds> <value>` one-line cache in the temp dir |
 | `src/quota.zig` | appends each source's quota samples to its own durable log, deduped, under a lock on the state file |
 | `src/codex_quota.zig` | `gaze codex-quota`: the JSON-RPC collector. Never on the render path |
-| `src/agy_quota.zig` | `gaze agy-quota`: launches a hidden Agy session until its statusLine emits quota. Never on the render path |
-| `src/fullscreen.zig` | Whether a fullscreen app has focus; gates the automatic Agy refresh. Lazy-loads user32/shell32 |
+| `src/agy_quota.zig` | `gaze agy-quota`: asks `agy usage --json` and records the Gemini windows. Never on the render path |
 | `src/zai_quota.zig` | `gaze zai-quota`: fetches the Z AI credit-usage endpoint. Never on the render path |
 | `src/codex_peek.zig` | Codex's limits, read from its session transcripts. Cached |
 | `src/peers.zig` | the other sources' levels, read from their logs |
@@ -141,6 +140,17 @@ is a reading that reads 0% ("window reset since sample"), never a missing one,
 and an idle week renders no reset time and stays out of the pace math; every
 other source's resetless field is malformed again, as before the zai windows.
 
+Agy has both routes. An open Agy session is a status line and writes
+`quota-agy.log` itself; with none open, `agy_quota.zig` asks the tool:
+`agy usage --json` prints one JSON object and opens no session and no
+updater. `command.data.groups[]` holds the allowances, and only the
+`Gemini Models` group is recorded: its `gemini-5h` and `gemini-weekly`
+buckets carry `remaining_fraction`, inverted as the payload's is, and an
+RFC 3339 `reset_time`. The answer must say `status` `SUCCESS`, and both
+buckets must carry a fraction within 0..1 and a reset still ahead, or
+nothing is recorded - so both routes write the same window names in the
+same line.
+
 Before adding a third tool, look for what it already writes to disk. gaze reads
 `.git/HEAD` rather than running `git`, and this is the same move.
 
@@ -149,8 +159,10 @@ Before adding a third tool, look for what it already writes to disk. gaze reads
 `gaze quota` is an explicit report over each source's own
 `quota-<source>.log`. When `GAZE_QUOTA_NOW` is unset and `--no-refresh` is not
 passed, it refreshes Agy via `agy_quota.zig` if `quota-agy.log` is missing or at
-least an hour old and no fullscreen app has focus (`fullscreen.zig`; `--refresh`
-forces it): an Agy session can surface a console window that no spawn flag hides.
+least 15 minutes old (`--refresh` forces it). A refresh that records nothing
+leaves the last good sample in place, and the empty `quota-agy.attempt` stamp
+holds the next try off for the same 15 minutes: a missing or hung Agy costs one
+ask per interval, never a 20 s wait on every report.
 Z AI refreshes via `zai_quota.zig` when the log is at
 least 5 minutes old and a key is configured - without one its bucket is absent.
 It computes the remaining 5h windows, learns weekly cost

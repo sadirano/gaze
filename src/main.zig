@@ -1094,7 +1094,6 @@ test {
     _ = agy_quota;
     _ = zai_quota;
     _ = quota_report;
-    _ = @import("fullscreen.zig");
     _ = pace;
     _ = codex_peek;
     _ = peers_mod;
