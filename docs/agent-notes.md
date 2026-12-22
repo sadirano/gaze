@@ -272,7 +272,8 @@ clock), and the default state directory is `$XDG_STATE_HOME/gaze` or
   path. A reader that closed early (`| head`) ends the process quietly, exit 0.
   A test in `stdio.zig` fails on any raw handle in `src/` (a new source file
   goes into its list), and `stdio_e2e.zig` runs both executables against a
-  reader that is already gone.
+  reader that is already gone. On Windows it also compares the output of
+  `gaze-db rows` with a reader paused until the overlapped pipe fills.
 - `{d:0>2}` on a **signed** integer formats with an explicit `+`. Cast to
   unsigned before zero-filling, or you get `$1.+42`.
 - The `statusLine` command in settings.json is run **through a shell**, so the

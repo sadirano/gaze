@@ -54,7 +54,7 @@ fn readerGone(err: anyerror) anyerror {
 
 /// Every other source, embedded so that a change to any of them recompiles the
 /// test that reads them.
-const sources = [_]struct { name: []const u8, text: []const u8 }{
+const sources = [_]struct { name: []const u8, text: [:0]const u8 }{
     .{ .name = "agy_quota.zig", .text = @embedFile("agy_quota.zig") },
     .{ .name = "cache.zig", .text = @embedFile("cache.zig") },
     .{ .name = "child.zig", .text = @embedFile("child.zig") },
@@ -79,13 +79,41 @@ const sources = [_]struct { name: []const u8, text: []const u8 }{
     .{ .name = "zai_quota.zig", .text = @embedFile("zai_quota.zig") },
 };
 
+test "standard-stream guard catches inferred file constructors" {
+    try std.testing.expect(findRawStandardStream("var out: Io.File.Writer = .initStreaming(.stdout(), io, &buf);") != null);
+    try std.testing.expect(findRawStandardStream("var out: Io.File.Writer = .initStreaming(\n    .stderr(), io, &buf);") != null);
+    try std.testing.expect(findRawStandardStream("const out = Io.File.stdout();") != null);
+    try std.testing.expect(findRawStandardStream("var out: Io.File.Writer = .initStreaming(stdio.stdout(), io, &buf);") == null);
+}
+
+fn findRawStandardStream(source: [:0]const u8) ?usize {
+    var tokens = std.zig.Tokenizer.init(source);
+    var owner = tokens.next();
+    var period = tokens.next();
+    var method = tokens.next();
+    while (method.tag != .eof) {
+        const next = tokens.next();
+        if (period.tag == .period and method.tag == .identifier and next.tag == .l_paren) {
+            const name = source[method.loc.start..method.loc.end];
+            if (std.mem.eql(u8, name, "stdout") or std.mem.eql(u8, name, "stderr")) {
+                if (owner.tag == .l_paren or owner.tag == .comma or owner.tag == .equal or
+                    owner.tag == .keyword_return or
+                    (owner.tag == .identifier and std.mem.eql(u8, source[owner.loc.start..owner.loc.end], "File")))
+                    return period.loc.start;
+            }
+        }
+        owner = period;
+        period = method;
+        method = next;
+    }
+    return null;
+}
+
 test "no source reaches a standard stream without its mode check" {
     for (sources) |source| {
-        for ([_][]const u8{ "Io.File.stdout()", "Io.File.stderr()" }) |raw| {
-            if (std.mem.indexOf(u8, source.text, raw)) |at| {
-                std.debug.print("{s}:{d}: {s} skips the mode check\n", .{ source.name, 1 + std.mem.count(u8, source.text[0..at], "\n"), raw });
-                return error.RawStandardStream;
-            }
+        if (findRawStandardStream(source.text)) |at| {
+            std.debug.print("{s}:{d}: standard stream skips the mode check\n", .{ source.name, 1 + std.mem.count(u8, source.text[0..at], "\n") });
+            return error.RawStandardStream;
         }
     }
 }
