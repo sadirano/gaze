@@ -4,15 +4,16 @@ const db = @import("db.zig");
 const report = @import("quota_report.zig");
 const quota = @import("quota.zig");
 const cache = @import("cache.zig");
+const stdio = @import("stdio.zig");
 
 const build_options = @import("build_options");
 
 const usage = "usage: gaze-db sync|rebuild|rows <source> [--since TS] [--until TS] [--stale]|query <SQL> [--stale]|--version\n";
-const stdout = db.stdout;
+const stdout = stdio.stdout;
 
 fn fail(io: Io, code: u8, reason: []const u8) noreturn {
-    Io.File.stderr().writeStreamingAll(io, reason) catch {};
-    Io.File.stderr().writeStreamingAll(io, "\n") catch {};
+    stdio.stderr().writeStreamingAll(io, reason) catch {};
+    stdio.stderr().writeStreamingAll(io, "\n") catch {};
     std.process.exit(code);
 }
 
@@ -29,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 2) fail(io, 1, usage);
     const command = args[1];
     if (std.mem.eql(u8, command, "--version") or std.mem.eql(u8, command, "-V")) {
-        Io.File.stdout().writeStreamingAll(io, "gaze-db " ++ build_options.version ++ "\n") catch {};
+        stdout().writeStreamingAll(io, "gaze-db " ++ build_options.version ++ "\n") catch {};
         return;
     }
     const is_sync = std.mem.eql(u8, command, "sync");
@@ -79,7 +80,7 @@ pub fn main(init: std.process.Init) !void {
     defer reader.close();
     if (sync_error) |err| {
         const as_of = db.staleDescription(a, &reader) catch fail(io, 3, try std.fmt.allocPrint(a, "sync failed: {s}", .{@errorName(err)}));
-        try Io.File.stderr().writeStreamingAll(io, try std.fmt.allocPrint(a, "stale: sync failed ({s}); data as of {s}\n", .{ @errorName(err), as_of }));
+        stdio.stderr().writeStreamingAll(io, try std.fmt.allocPrint(a, "stale: sync failed ({s}); data as of {s}\n", .{ @errorName(err), as_of })) catch {};
     }
     if (is_rows) {
         db.rows(a, io, &reader, args[2], since, until) catch |err| outputFailed(io, a, err);

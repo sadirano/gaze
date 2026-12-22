@@ -44,6 +44,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/dirty.zig` | the `git status` call, behind the cache |
 | `src/hoot.zig` | the `hoot count` call, behind the cache |
 | `src/cache.zig` | `<unix seconds> <value>` one-line cache in the temp dir |
+| `src/stdio.zig` | stdout and stderr as Windows needs them driven: mode-checked handles, and a quiet exit once the reader is gone |
 | `src/quota.zig` | appends each source's quota samples to its own durable log, deduped, under a lock on the state file |
 | `src/codex_quota.zig` | `gaze codex-quota`: the JSON-RPC collector. Never on the render path |
 | `src/agy_quota.zig` | `gaze agy-quota`: asks `agy usage --json` and records the Gemini windows. Never on the render path |
@@ -55,7 +56,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/db.zig` | gaze-db's rebuildable SQLite index of the quota logs (the logs stay the authority) |
 | `src/db_main.zig` | the `gaze-db` executable: `sync`, `rows`, `query`, `rebuild` |
 | `src/sqlite.zig` | the thin SQLite binding gaze-db uses; gaze.exe never links it |
-| `src/db_e2e.zig`, `src/codex_e2e.zig` | end-to-end CLI tests against an isolated log directory |
+| `src/db_e2e.zig`, `src/codex_e2e.zig`, `src/stdio_e2e.zig` | end-to-end CLI tests against an isolated log directory |
 | `src/test_codex_server.zig` | local app-server fixture for the Codex tests; never contacts Codex |
 
 ## Build and test
@@ -254,6 +255,14 @@ clock), and the default state directory is `$XDG_STATE_HOME/gaze` or
 
 - Local wall-clock time comes from `GetLocalTime`, to avoid carrying a timezone
   database for two digits. Other platforms fall back to UTC.
+- stdout and stderr are reached only through `stdio.zig` (`stdio.stdout()`,
+  `stdio.stderr()`, `stdio.write`), never `Io.File.stdout()`. Git Bash hands a
+  child a pipe opened for overlapped I/O, which Zig's synchronous write path
+  treats as unreachable once the pipe fills; the handle's real mode picks the
+  path. A reader that closed early (`| head`) ends the process quietly, exit 0.
+  A test in `stdio.zig` fails on any raw handle in `src/` (a new source file
+  goes into its list), and `stdio_e2e.zig` runs both executables against a
+  reader that is already gone.
 - `{d:0>2}` on a **signed** integer formats with an explicit `+`. Cast to
   unsigned before zero-filling, or you get `$1.+42`.
 - The `statusLine` command in settings.json is run **through a shell**, so the

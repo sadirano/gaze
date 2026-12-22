@@ -33,3 +33,6 @@ not a preference; `x gaze :build` adds `nix --sync-bin`) and `zig build test`
 - Cast to unsigned before `{d:0>2}`. The settings `statusLine` path uses
   forward slashes.
 - gaze.exe never links SQLite; quota.db is a cache owned by gaze-db, rebuilt from the logs.
+- Every write to stdout or stderr goes through `stdio.zig`. A raw
+  `Io.File.stdout()` skips the handle's mode check: Git Bash pipes are
+  overlapped, and a full one crashes the write.

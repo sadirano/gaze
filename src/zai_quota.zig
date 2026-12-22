@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const quota = @import("quota.zig");
 const cache = @import("cache.zig");
+const stdio = @import("stdio.zig");
 
 pub const source = "zai";
 pub const log_name = "quota-zai.log";
@@ -86,10 +87,10 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const io = init.io;
     const opts = parseArgs(args) catch |err| {
         report(io, err);
-        try Io.File.stderr().writeStreamingAll(io, usage);
+        stdio.stderr().writeStreamingAll(io, usage) catch {};
         std.process.exit(2);
     } orelse {
-        try Io.File.stdout().writeStreamingAll(io, usage);
+        try stdio.write(io, usage);
         return;
     };
     var arena = std.heap.ArenaAllocator.init(init.gpa);
@@ -109,7 +110,7 @@ fn report(io: Io, err: anyerror) void {
         std.fmt.bufPrint(&buf, "gaze zai quota: {s} (code {d}: {s}); no new sample recorded\n", .{ @errorName(err), last_code, last_msg })
     else
         std.fmt.bufPrint(&buf, "gaze zai quota: {s}; no new sample recorded\n", .{@errorName(err)})) catch return;
-    Io.File.stderr().writeStreamingAll(io, line) catch {};
+    stdio.stderr().writeStreamingAll(io, line) catch {};
 }
 
 pub fn refresh(a: Allocator, io: Io, env: *const std.process.Environ.Map, opts: Options) !void {

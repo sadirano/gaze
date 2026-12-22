@@ -74,6 +74,16 @@ pub fn build(b: *std.Build) void {
     run_db_e2e.addArtifactArg(db_exe);
     test_step.dependOn(&run_db_e2e.step);
 
+    const stdio_e2e = b.addExecutable(.{ .name = "stdio-e2e", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/stdio_e2e.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const run_stdio_e2e = b.addRunArtifact(stdio_e2e);
+    run_stdio_e2e.addArtifactArg(exe);
+    run_stdio_e2e.addArtifactArg(db_exe);
+    test_step.dependOn(&run_stdio_e2e.step);
+
     const fake = b.addExecutable(.{ .name = "fake-codex", .root_module = b.createModule(.{
         .root_source_file = b.path("src/test_codex_server.zig"),
         .target = target,

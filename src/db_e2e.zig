@@ -1,6 +1,7 @@
 //! CLI checks against an isolated log directory.
 const std = @import("std");
 const Io = std.Io;
+const stdio = @import("stdio.zig");
 
 fn run(a: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, exe: []const u8, args: []const []const u8, expected: u8) !std.process.RunResult {
     var argv: std.ArrayList([]const u8) = .empty;
@@ -72,5 +73,5 @@ pub fn main(init: std.process.Init) !void {
     if (recovered.stdout.len != 0 or recovered.stderr.len != 0) return error.RebuildAfterDeleteOutput;
     const emptied = try run(a, io, init.environ_map, exe, &.{ "rows", "claude" }, 0);
     if (emptied.stdout.len != 0 or emptied.stderr.len != 0) return error.RowsAfterRebuild;
-    try Io.File.stdout().writeStreamingAll(io, "gaze-db CLI: implicit sync, JSONL, TSV, read-only query, failure, stale and rebuild after a deleted log cases passed\n");
+    try stdio.write(io, "gaze-db CLI: implicit sync, JSONL, TSV, read-only query, failure, stale and rebuild after a deleted log cases passed\n");
 }

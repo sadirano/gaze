@@ -8,6 +8,7 @@ const zai_quota = @import("zai_quota.zig");
 const pace_mod = @import("pace.zig");
 const quota = @import("quota.zig");
 const sources_mod = @import("sources.zig");
+const stdio = @import("stdio.zig");
 
 pub const usage =
     \\gaze quota - every agent's 5h and weekly quota, and whether the weekly will get used.
@@ -358,9 +359,8 @@ fn measureWithPlan(a: Allocator, rows: Rows, spec: Spec, now: i64, hours: f64, t
 }
 
 fn outputJson(a: Allocator, io: Io, now: i64, hours: f64, buckets: []const Bucket) !void {
-    const out = Io.File.stdout();
     const head = try std.fmt.allocPrint(a, "{{\n  \"now\": {d},\n  \"active_hours\": {d},\n  \"buckets\": [\n", .{ now, hours });
-    try out.writeStreamingAll(io, head);
+    try stdio.write(io, head);
     for (buckets, 0..) |bucket, i| {
         const data = switch (bucket) {
             .sampled => |s| try sampledJson(a, s),
@@ -370,11 +370,11 @@ fn outputJson(a: Allocator, io: Io, now: i64, hours: f64, buckets: []const Bucke
                 break :blk try std.fmt.allocPrint(a, "{s},\"plan\":null}}", .{base[0 .. base.len - 1]});
             },
         };
-        try out.writeStreamingAll(io, "    ");
-        try out.writeStreamingAll(io, data);
-        try out.writeStreamingAll(io, if (i + 1 == buckets.len) "\n" else ",\n");
+        try stdio.write(io, "    ");
+        try stdio.write(io, data);
+        try stdio.write(io, if (i + 1 == buckets.len) "\n" else ",\n");
     }
-    try out.writeStreamingAll(io, "  ]\n}\n");
+    try stdio.write(io, "  ]\n}\n");
 }
 
 /// One sampled bucket as JSON: the standard fields every source shares, plus
@@ -429,7 +429,7 @@ fn outputBrief(a: Allocator, io: Io, buckets: []const Bucket) !void {
             .unsampled => |u| try std.fmt.allocPrint(a, "{s} no-samples{s}\n", .{ u.id, if (u.plan_config != null) " plan=unavailable" else "" }),
             .sampled => |s| try briefSampled(a, s),
         };
-        try Io.File.stdout().writeStreamingAll(io, line);
+        try stdio.write(io, line);
     }
 }
 
@@ -502,15 +502,15 @@ fn colorize(a: Allocator, color: bool, code: []const u8, value: []const u8) ![]c
 fn outputTable(a: Allocator, io: Io, now: i64, hours: f64, buckets: []const Bucket, color: bool) !void {
     const offset = localOffset();
     const header = try std.fmt.allocPrint(a, "quota  {s}  active {d}h/day", .{ try fmtAt(a, now, offset), hours });
-    try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "{s}\n", .{try colorize(a, color, "1", header)}));
-    if (buckets.len == 0) try Io.File.stdout().writeStreamingAll(io, "\nno tool has sampled quota yet; list the ones you use in GAZE_SOURCES to see them anyway\n");
+    try stdio.write(io, try std.fmt.allocPrint(a, "{s}\n", .{try colorize(a, color, "1", header)}));
+    if (buckets.len == 0) try stdio.write(io, "\nno tool has sampled quota yet; list the ones you use in GAZE_SOURCES to see them anyway\n");
     for (buckets) |bucket| {
         switch (bucket) {
             .unsampled => |u| {
-                try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "\n{s}  {s}\n", .{ try colorize(a, color, "1", u.name), try colorize(a, color, "2", "no samples") }));
-                if (u.plan_config != null) try Io.File.stdout().writeStreamingAll(io, "  plan    unavailable (no sample in this week)\n");
+                try stdio.write(io, try std.fmt.allocPrint(a, "\n{s}  {s}\n", .{ try colorize(a, color, "1", u.name), try colorize(a, color, "2", "no samples") }));
+                if (u.plan_config != null) try stdio.write(io, "  plan    unavailable (no sample in this week)\n");
             },
-            .sampled => |s| try Io.File.stdout().writeStreamingAll(io, try sampledText(a, color, now, offset, s)),
+            .sampled => |s| try stdio.write(io, try sampledText(a, color, now, offset, s)),
         }
     }
 }
@@ -548,7 +548,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const env = init.environ_map;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "--agent")) {
-            try Io.File.stdout().writeStreamingAll(io, usage);
+            try stdio.write(io, usage);
             return;
         }
     }
@@ -560,7 +560,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const hours = std.fmt.parseFloat(f64, raw_hours) catch std.math.nan(f64);
     if (!(hours >= 1 and hours <= 24)) {
         const msg = try std.fmt.allocPrint(a, "quota: --hours must be a number from 1 to 24, got '{s}'\n", .{raw_hours});
-        try Io.File.stderr().writeStreamingAll(io, msg);
+        stdio.stderr().writeStreamingAll(io, msg) catch {};
         std.process.exit(2);
     }
     var raw_sources: ?[]const u8 = env.get(sources_mod.env_name);
@@ -570,7 +570,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     }
     const sources = sources_mod.parse(a, raw_sources) catch {
         const msg = try std.fmt.allocPrint(a, "quota: sources must be a comma list of claude, codex, agy, zai, got '{s}'\n", .{raw_sources.?});
-        try Io.File.stderr().writeStreamingAll(io, msg);
+        stdio.stderr().writeStreamingAll(io, msg) catch {};
         std.process.exit(2);
     };
     const now_override = env.get("GAZE_QUOTA_NOW");
@@ -592,7 +592,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             }) catch |err| {
                 var err_buf: [256]u8 = undefined;
                 const msg = std.fmt.bufPrint(&err_buf, "quota: agy refresh failed ({s}); using cached log\n", .{@errorName(err)}) catch "";
-                Io.File.stderr().writeStreamingAll(io, msg) catch {};
+                stdio.stderr().writeStreamingAll(io, msg) catch {};
             };
             if (now_override == null) now = cache.nowSeconds(io);
         }
@@ -615,7 +615,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
             }) catch |err| {
                 var err_buf: [256]u8 = undefined;
                 const msg = std.fmt.bufPrint(&err_buf, "quota: zai refresh failed ({s}); using cached log\n", .{@errorName(err)}) catch "";
-                Io.File.stderr().writeStreamingAll(io, msg) catch {};
+                stdio.stderr().writeStreamingAll(io, msg) catch {};
             };
             if (now_override == null) now = cache.nowSeconds(io);
         }
@@ -636,7 +636,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         const raw = env.get(key);
         const plan = pace_mod.planFrom(raw);
         if (raw != null and plan == null) {
-            try Io.File.stderr().writeStreamingAll(io, try std.fmt.allocPrint(a, "quota: {s} must look like 4.5d:90, got '{s}'\n", .{ key, raw.? }));
+            stdio.stderr().writeStreamingAll(io, try std.fmt.allocPrint(a, "quota: {s} must look like 4.5d:90, got '{s}'\n", .{ key, raw.? })) catch {};
             std.process.exit(2);
         }
         try appendShown(a, &buckets, sources, try measureWithPlan(a, rows, spec, now, hours, if (hours >= 24) 60 else 85, offset, plan));
@@ -651,7 +651,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         return;
     };
     const no_color = env.get("NO_COLOR") != null;
-    const color = !no_color and !contains(args, "--no-color") and (Io.File.stdout().isTty(io) catch false);
+    const color = !no_color and !contains(args, "--no-color") and (stdio.stdout().isTty(io) catch false);
     try outputTable(a, io, now, hours, list, color);
 }
 /// Auto leaves out a bucket that never sampled: a tool this person does not

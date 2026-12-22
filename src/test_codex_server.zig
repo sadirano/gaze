@@ -1,6 +1,7 @@
 //! Local JSONL protocol fixture; never contacts Codex or reads credentials.
 const std = @import("std");
 const Io = std.Io;
+const stdio = @import("stdio.zig");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -18,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
     var buf: [4096]u8 = undefined;
     var reader = Io.File.stdin().readerStreaming(io, &buf);
     try expectMethod(init.arena.allocator(), &reader.interface, "initialize");
-    const out = Io.File.stdout();
+    const out = stdio.stdout();
     if (std.mem.eql(u8, mode, "rpc-error")) {
         try out.writeStreamingAll(io, "{\"id\":1,\"error\":{\"code\":-1,\"message\":\"PRIVATE-DIAGNOSTIC\"}}\n");
         return;

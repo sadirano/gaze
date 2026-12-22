@@ -26,6 +26,7 @@ const quota_report = @import("quota_report.zig");
 const codex_peek = @import("codex_peek.zig");
 const peers_mod = @import("peers.zig");
 const sources_mod = @import("sources.zig");
+const stdio = @import("stdio.zig");
 const pace = @import("pace.zig");
 const build_options = @import("build_options");
 
@@ -176,13 +177,20 @@ const Config = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
-    const arena = init.arena.allocator();
     const io = init.io;
 
     var out_buf: [8192]u8 = undefined;
-    var out_fw: Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
+    var out_fw: Io.File.Writer = .initStreaming(stdio.stdout(), io, &out_buf);
+    defer out_fw.interface.flush() catch {};
+    // A reader that closed early ends gaze quietly; any other failed write is
+    // the error it was.
+    statusLine(init, &out_fw) catch |err| return stdio.writeFailed(&out_fw, err);
+}
+
+fn statusLine(init: std.process.Init, out_fw: *Io.File.Writer) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
     const out = &out_fw.interface;
-    defer out.flush() catch {};
 
     const args = try init.minimal.args.toSlice(arena);
     if (args.len > 1 and std.mem.eql(u8, args[1], "codex-quota")) {
@@ -1098,6 +1106,7 @@ test {
     _ = codex_peek;
     _ = peers_mod;
     _ = sources_mod;
+    _ = stdio;
     _ = cache;
     _ = git;
     _ = quota_mod;
