@@ -67,5 +67,10 @@ pub fn main(init: std.process.Init) !void {
     const stale = try run(a, io, init.environ_map, exe, &.{ "rows", "claude", "--stale" }, 0);
     if (!std.mem.eql(u8, stale.stdout, rows.stdout)) return error.StaleRows;
     if (!std.mem.startsWith(u8, stale.stderr, "stale: sync failed (MissingTrackedLog); data as of claude=")) return error.StaleDiagnostic;
-    try Io.File.stdout().writeStreamingAll(io, "gaze-db CLI: implicit sync, JSONL, TSV, read-only query, failure and stale cases passed\n");
+    // A deleted log is recovered by a rebuild, which then indexes only what is left.
+    const recovered = try run(a, io, init.environ_map, exe, &.{"rebuild"}, 0);
+    if (recovered.stdout.len != 0 or recovered.stderr.len != 0) return error.RebuildAfterDeleteOutput;
+    const emptied = try run(a, io, init.environ_map, exe, &.{ "rows", "claude" }, 0);
+    if (emptied.stdout.len != 0 or emptied.stderr.len != 0) return error.RowsAfterRebuild;
+    try Io.File.stdout().writeStreamingAll(io, "gaze-db CLI: implicit sync, JSONL, TSV, read-only query, failure, stale and rebuild after a deleted log cases passed\n");
 }

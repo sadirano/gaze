@@ -270,7 +270,9 @@ pub fn sync(a: Allocator, io: Io, dir_path: []const u8, wait_ms: c_int, now: i64
     if (version == .newer) return error.NewerDatabase;
     var tracked_sources: std.ArrayList([]const u8) = .empty;
     const stored_schema = try scalar(&db, "PRAGMA user_version");
-    if (stored_schema == schema_version) {
+    // A rebuild starts from the logs on disk, so a tracked log the user deleted
+    // (README: "delete it when you no longer want the history") is no failure.
+    if (!force_rebuild and stored_schema == schema_version) {
         var tracked = try db.prepare("SELECT source FROM ingest");
         defer tracked.finalize();
         while (try tracked.step() == .row) {
@@ -615,6 +617,28 @@ test "tracked missing log fails without changing records" {
     _ = try sync(a, io, dir, 1000, 100, false);
     try tmp.dir.deleteFile(io, "quota-claude.log");
     try std.testing.expectError(error.MissingTrackedLog, sync(a, io, dir, 1000, 200, false));
+    try std.testing.expectEqual(@as(i64, 1), try testCount(a, dir));
+}
+
+test "rebuild recovers from a deleted tracked log" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try testDir(&tmp, io, &path_buf);
+    try testWrite(&tmp, io, "100 5h=1@300\n");
+    _ = try sync(a, io, dir, 1000, 100, false);
+    try tmp.dir.deleteFile(io, "quota-claude.log");
+    const stats = try sync(a, io, dir, 1000, 200, true);
+    try std.testing.expectEqual(@as(usize, 0), stats.len);
+    try std.testing.expectEqual(@as(i64, 0), try testCount(a, dir));
+    // The index tracks only what is on disk: a log that comes back syncs plainly.
+    try testWrite(&tmp, io, "200 5h=2@300\n");
+    const again = try sync(a, io, dir, 1000, 300, false);
+    try std.testing.expectEqual(@as(usize, 1), again.len);
     try std.testing.expectEqual(@as(i64, 1), try testCount(a, dir));
 }
 

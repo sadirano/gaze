@@ -293,9 +293,10 @@ gaze-db rebuild
 ```
 
 `rows` emits JSONL, `query` emits TSV, and both sync first. `--stale` allows
-either read to use the last compatible index if a sync fails. Set
-`GAZE_QUOTA_DIR` to select the log directory and `GAZE_DB_WAIT_MS` to change
-the database busy timeout (default 10000 ms).
+either read to use the last compatible index if a sync fails. A sync refuses a
+tracked log that was deleted; `gaze-db rebuild` then indexes the logs that
+remain. Set `GAZE_QUOTA_DIR` to select the log directory and `GAZE_DB_WAIT_MS`
+to change the database busy timeout (default 10000 ms).
 
 ## How much the other tools have used
 
