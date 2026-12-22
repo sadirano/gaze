@@ -557,6 +557,20 @@ pub fn record(
     lock.setLength(io, state_line.len) catch {};
 }
 
+/// What a status line should show for `s`: its windows reconciled against the
+/// source's shared state, which every session's render and every collector
+/// feeds. A session that has been idle still holds the level its last own
+/// request saw; the state already carries the higher level another session
+/// recorded since, in the same window. Without readable state, `s` as given.
+pub fn shared(arena: std.mem.Allocator, io: Io, dir: []const u8, s: Sample, out: *[max_windows]Window) []const Window {
+    var src_buf: [max_name_len]u8 = undefined;
+    const src = writeName(&src_buf, s.source) catch return s.windows;
+    const state_path = std.fmt.allocPrint(arena, "{s}{c}quota-{s}.state", .{ dir, std.fs.path.sep, src }) catch return s.windows;
+    const state = Io.Dir.cwd().readFileAlloc(io, state_path, arena, .limited(1024)) catch return s.windows;
+    const prev = arena.create([max_windows]Window) catch return s.windows;
+    return reconcileState(s, state, prev, out).windows;
+}
+
 /// The timestamp of the last complete line of the log at `path`, if any.
 pub fn lastLogTime(io: Io, path: []const u8) ?i64 {
     const file = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
@@ -1007,4 +1021,30 @@ test "record stands down while another writer holds the state lock" {
     record(g, io, dir, .{ .now = 1000, .source = "claude", .windows = &claude_windows }, 300);
     held.close(io);
     try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, "quota-claude.log", .{}));
+}
+
+test "shared shows the higher level another session recorded in the same window" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "quota-claude.state", .data = "1000\t5h=72@20000 7d=30@90000" });
+    const stale = [_]Window{ .{ .name = "5h", .pct = 61, .reset = 20000 }, .{ .name = "7d", .pct = 29, .reset = 90000 } };
+    var out: [max_windows]Window = undefined;
+    const got = shared(a, io, dir, .{ .now = 1100, .source = "claude", .windows = &stale }, &out);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    for (got) |w| {
+        if (std.mem.eql(u8, w.name, "5h")) try std.testing.expectEqual(@as(i64, 72), w.pct);
+        if (std.mem.eql(u8, w.name, "7d")) try std.testing.expectEqual(@as(i64, 30), w.pct);
+    }
+    // A new window (later reset) is not held down by the old one's level.
+    const fresh = [_]Window{.{ .name = "5h", .pct = 3, .reset = 38000 }};
+    const next = shared(a, io, dir, .{ .now = 21000, .source = "claude", .windows = &fresh }, &out);
+    for (next) |w| if (std.mem.eql(u8, w.name, "5h")) try std.testing.expectEqual(@as(i64, 3), w.pct);
+    // No state: the sample as given.
+    const none = shared(a, io, "Z:/no/such/dir", .{ .now = 1100, .source = "claude", .windows = &stale }, &out);
+    try std.testing.expectEqual(@as(i64, 61), none[0].pct);
 }

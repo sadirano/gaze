@@ -496,13 +496,17 @@ fn render(
     const q = collectQuota(root, &win_buf, now);
     const source = cfg.source orelse q.source;
     const quota_dir = quota_mod.stateDir(arena, env) catch ".";
+    // Show the level every session has seen, not only this one: an idle
+    // session's payload keeps the level of its own last request.
+    var shown_buf: [quota_mod.max_windows]quota_mod.Window = undefined;
+    const shown_windows = quota_mod.shared(arena, io, quota_dir, .{ .now = now, .source = source, .windows = q.windows }, &shown_buf);
     var glyphs: [quota_mod.max_windows]?pace.Glyph = @splat(null);
-    if (cfg.pace) paceGlyphs(arena, io, quota_dir, tmpDir(env), env, source, q.windows, cfg.pace_ttl_s, pace.hoursFrom(env.get("QUOTA_ACTIVE_HOURS")), now, &glyphs);
+    if (cfg.pace) paceGlyphs(arena, io, quota_dir, tmpDir(env), env, source, shown_windows, cfg.pace_ttl_s, pace.hoursFrom(env.get("QUOTA_ACTIVE_HOURS")), now, &glyphs);
     // One segment per allowance, labelled when there is more than one to tell
     // apart. Antigravity meters a Claude model and a Gemini model separately, so
     // a bare row of four percentages would say nothing about which is which.
     var group: ?[]const u8 = null;
-    for (q.windows, 0..) |w, wi| {
+    for (shown_windows, 0..) |w, wi| {
         // A window the payload named but gave no level for is absent, not 0%.
         if (w.pct == quota_mod.absent) continue;
         const g = quota_mod.groupOf(w.name);
