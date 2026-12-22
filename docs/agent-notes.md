@@ -44,6 +44,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/dirty.zig` | the `git status` call, behind the cache |
 | `src/hoot.zig` | the `hoot count` call, behind the cache |
 | `src/cache.zig` | `<unix seconds> <value>` one-line cache in the temp dir |
+| `src/child.zig` | a collector's child process: no window, and on Windows in a job that ends with gaze |
 | `src/stdio.zig` | stdout and stderr as Windows needs them driven: mode-checked handles, and a quiet exit once the reader is gone |
 | `src/quota.zig` | appends each source's quota samples to its own durable log, deduped, under a lock on the state file |
 | `src/codex_quota.zig` | `gaze codex-quota`: the JSON-RPC collector. Never on the render path |
@@ -154,6 +155,15 @@ same line.
 
 Before adding a third tool, look for what it already writes to disk. gaze reads
 `.git/HEAD` rather than running `git`, and this is the same move.
+
+The collectors start their tool through `child.zig` (`codex app-server`,
+`agy usage`). On Windows, it starts the child suspended without a console
+window. The child inherits gaze's lifetime job at creation, then joins its
+own kill-on-close job before resuming. A job setup failure aborts collection.
+Closing the collector's job handle ends its tree, and Windows closes the
+lifetime job when gaze exits. On POSIX, cleanup kills the collector's process
+group. Teardown ends the tree before cancelling the read and keeps the local
+pipe handles open until the read has stopped.
 
 ## gaze quota
 

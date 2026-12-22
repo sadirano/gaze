@@ -9,6 +9,7 @@ const Value = std.json.Value;
 const quota = @import("quota.zig");
 const cache = @import("cache.zig");
 const stdio = @import("stdio.zig");
+const spawn = @import("child.zig").spawn;
 
 const source = "agy";
 const log_name = "quota-agy.log";
@@ -276,21 +277,24 @@ fn ask(a: Allocator, io: Io, env: *const std.process.Environ.Map, agy: []const u
     var child_env = try env.clone(a);
     defer child_env.deinit();
     try child_env.put("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
-    var child = try std.process.spawn(io, .{
+    var child = try spawn(io, .{
         .argv = &.{ agy, "usage", "--json" },
         .environ_map = &child_env,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
-        .create_no_window = true,
     });
-    defer child.kill(io);
+    defer child.reap(io);
     const Result = union(enum) { reply: anyerror![]const u8, timeout: Io.Cancelable!void };
     var buffer: [2]Result = undefined;
     var select = Io.Select(Result).init(io, &buffer);
-    // Do not release the pipe or the arena until a canceled read has stopped.
-    defer select.cancelDiscard();
-    try select.concurrent(.reply, readStdout, .{ a, io, child.stdout.? });
+    // Close the child's end first. The local handles and arena must stay
+    // valid until the exchange has stopped using them.
+    defer {
+        child.terminate();
+        select.cancelDiscard();
+    }
+    try select.concurrent(.reply, readStdout, .{ a, io, child.stdout().? });
     try select.concurrent(.timeout, waitTimeout, .{ io, timeout_ms });
     return switch (try select.await()) {
         .reply => |result| try result,

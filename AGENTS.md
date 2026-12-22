@@ -36,3 +36,6 @@ not a preference; `x gaze :build` adds `nix --sync-bin`) and `zig build test`
 - Every write to stdout or stderr goes through `stdio.zig`. A raw
   `Io.File.stdout()` skips the handle's mode check: Git Bash pipes are
   overlapped, and a full one crashes the write.
+- A collector starts its tool through `child.zig`, never `std.process.spawn`:
+  no window, and on Windows a job that ends with gaze, so nothing the tool
+  starts outlives it.

@@ -7,6 +7,7 @@ const Value = std.json.Value;
 const quota = @import("quota.zig");
 const cache = @import("cache.zig");
 const stdio = @import("stdio.zig");
+const spawn = @import("child.zig").spawn;
 
 pub const usage =
     \\gaze codex-quota [options]
@@ -237,20 +238,23 @@ fn normalize(a: Allocator, root: Value) ![]const quota.Window {
 
 fn readLimits(a: Allocator, io: Io, opts: Options) ![]const u8 {
     const args = [_][]const u8{ opts.codex, "app-server", "proxy" };
-    var child = try std.process.spawn(io, .{
+    var child = try spawn(io, .{
         .argv = args[0..if (opts.proxy) @as(usize, 3) else 2],
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
-        .create_no_window = true,
     });
-    defer child.kill(io);
+    defer child.reap(io);
     const Result = union(enum) { reply: anyerror![]const u8, timeout: Io.Cancelable!void };
     var buffer: [2]Result = undefined;
     var select = Io.Select(Result).init(io, &buffer);
-    // Do not release the pipes or arena until a canceled RPC has stopped reading.
-    defer select.cancelDiscard();
-    try select.concurrent(.reply, exchange, .{ a, io, child.stdin.?, child.stdout.? });
+    // Close the child's end first. The local handles and arena must stay
+    // valid until the exchange has stopped using them.
+    defer {
+        child.terminate();
+        select.cancelDiscard();
+    }
+    try select.concurrent(.reply, exchange, .{ a, io, child.stdin().?, child.stdout().? });
     try select.concurrent(.timeout, waitTimeout, .{ io, opts.timeout_ms });
     return switch (try select.await()) {
         .reply => |result| try result,

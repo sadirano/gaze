@@ -57,6 +57,7 @@ fn readerGone(err: anyerror) anyerror {
 const sources = [_]struct { name: []const u8, text: []const u8 }{
     .{ .name = "agy_quota.zig", .text = @embedFile("agy_quota.zig") },
     .{ .name = "cache.zig", .text = @embedFile("cache.zig") },
+    .{ .name = "child.zig", .text = @embedFile("child.zig") },
     .{ .name = "codex_e2e.zig", .text = @embedFile("codex_e2e.zig") },
     .{ .name = "codex_peek.zig", .text = @embedFile("codex_peek.zig") },
     .{ .name = "codex_quota.zig", .text = @embedFile("codex_quota.zig") },
