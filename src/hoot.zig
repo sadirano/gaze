@@ -26,17 +26,39 @@ pub fn count(
     ttl_s: u32,
     tmp_dir: []const u8,
 ) ?i64 {
-    const path = cache.pathFor(arena, tmp_dir, "hoot", "inbox") catch
-        return spawn(arena, io);
+    return countWith(arena, io, ttl_s, tmp_dir, Spawner{ .arena = arena, .io = io });
+}
+
+const Spawner = struct {
+    arena: std.mem.Allocator,
+    io: Io,
+    fn run(self: Spawner) ?i64 {
+        return spawn(self.arena, self.io);
+    }
+};
+
+/// `count` with the poll injected, so tests can count spawns.
+fn countWith(
+    arena: std.mem.Allocator,
+    io: Io,
+    ttl_s: u32,
+    tmp_dir: []const u8,
+    poller: anytype,
+) ?i64 {
+    if (ttl_s == 0) return poller.run();
+    // A cache that cannot be stored would turn every redraw into a spawn; no
+    // badge instead.
+    const path = cache.pathFor(arena, tmp_dir, "hoot", "inbox") catch return null;
     const now = cache.nowSeconds(io);
 
-    if (ttl_s > 0) {
-        if (cache.read(arena, io, path, ttl_s, now)) |v| {
-            return std.fmt.parseInt(i64, v, 10) catch null;
-        }
+    if (cache.read(arena, io, path, ttl_s, now)) |v| {
+        return std.fmt.parseInt(i64, v, 10) catch null;
     }
 
-    const fresh = spawn(arena, io);
+    // Claim the interval before spawning, so a failed or hung poll is cached
+    // and an unwritable cache spawns nothing.
+    cache.write(io, path, failed, now) catch return null;
+    const fresh = poller.run();
     var buf: [32]u8 = undefined;
     const text = if (fresh) |n| std.fmt.bufPrint(&buf, "{d}", .{n}) catch return fresh else failed;
     cache.write(io, path, text, now) catch {};
@@ -125,4 +147,35 @@ test "coldSoon warns inside the lead, only for a TTL well above it" {
     try std.testing.expect(!coldSoon(1000, 1100, null, 600));
     try std.testing.expect(!coldSoon(1000, 1100, 3600, 0));
     try std.testing.expect(!coldSoon(std.math.minInt(i64), std.math.maxInt(i64), 3600, 600));
+}
+
+const CountingPoller = struct {
+    calls: *usize,
+    result: ?i64,
+    fn run(self: CountingPoller) ?i64 {
+        self.calls.* += 1;
+        return self.result;
+    }
+};
+
+test "an unwritable cache dir never spawns hoot, and a failed poll is cached" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const missing = try std.fs.path.join(a, &.{ root, "missing" });
+    var calls: usize = 0;
+    for (0..100) |_| {
+        try std.testing.expectEqual(@as(?i64, null), countWith(a, io, 10, missing, CountingPoller{ .calls = &calls, .result = 3 }));
+    }
+    try std.testing.expectEqual(@as(usize, 0), calls);
+
+    for (0..100) |_| {
+        try std.testing.expectEqual(@as(?i64, null), countWith(a, io, 3600, root, CountingPoller{ .calls = &calls, .result = null }));
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls);
 }
