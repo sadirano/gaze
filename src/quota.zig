@@ -109,20 +109,25 @@ pub fn formatLine(buf: []u8, s: Sample) ![]const u8 {
     for (s.windows, 0..) |w, i| {
         if (i >= max_windows) break;
         if (w.pct == absent) continue;
-        buf[n] = '\t';
-        n += 1;
+        try put(buf, &n, '\t');
         n += (try writeName(buf[n..], w.name)).len;
         n += (try std.fmt.bufPrint(buf[n..], "={d}", .{w.pct})).len;
         if (w.reset != absent) n += (try std.fmt.bufPrint(buf[n..], "@{d}", .{w.reset})).len;
     }
     if (s.observed_at != absent and s.observed_at < s.now) {
-        buf[n] = '\t';
-        n += 1;
+        try put(buf, &n, '\t');
         n += (try std.fmt.bufPrint(buf[n..], "!obs={d}", .{s.observed_at})).len;
     }
-    if (n + 1 > buf.len) return error.NoSpaceLeft;
-    buf[n] = '\n';
-    return buf[0 .. n + 1];
+    try put(buf, &n, '\n');
+    return buf[0..n];
+}
+
+/// `bufPrint` and `writeName` still succeed when their text ends on the
+/// buffer's last byte, so the byte after them needs a check of its own.
+fn put(buf: []u8, n: *usize, byte: u8) !void {
+    if (n.* >= buf.len) return error.NoSpaceLeft;
+    buf[n.*] = byte;
+    n.* += 1;
 }
 
 /// How far a reset may drift before it counts as moved. A countdown such as
@@ -332,7 +337,8 @@ fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) S
     return result;
 }
 
-/// State keys are small; any damaged token makes the previous sample unknown.
+/// State keys are small; any damaged token makes the previous sample unknown,
+/// a percentage outside 0 to 100 included.
 fn parseState(state: ?[]const u8, out: *[max_windows]Window) ?[]const Window {
     const content = state orelse return null;
     const tab = std.mem.indexOfScalar(u8, content, '\t') orelse return null;
@@ -357,6 +363,7 @@ fn parseState(state: ?[]const u8, out: *[max_windows]Window) ?[]const Window {
         };
         const at = std.mem.indexOfScalarPos(u8, field, eq + 1, '@');
         const pct = std.fmt.parseInt(i64, field[eq + 1 .. at orelse field.len], 10) catch return null;
+        if (pct < 0 or pct > 100) return null;
         const reset = if (at) |i| std.fmt.parseInt(i64, field[i + 1 ..], 10) catch return null else absent;
         out[n] = .{ .name = field[0..eq], .pct = pct, .reset = reset };
         n += 1;
@@ -379,16 +386,13 @@ pub fn stateKey(buf: []u8, s: Sample) ![]const u8 {
     for (s.windows, 0..) |w, i| {
         if (i >= max_windows) break;
         if (w.pct == absent) continue;
-        if (n > 0) {
-            buf[n] = ' ';
-            n += 1;
-        }
+        if (n > 0) try put(buf, &n, ' ');
         n += (try writeName(buf[n..], w.name)).len;
         n += (try std.fmt.bufPrint(buf[n..], "={d}", .{w.pct})).len;
         if (w.reset != absent) n += (try std.fmt.bufPrint(buf[n..], "@{d}", .{w.reset})).len;
     }
     if (s.observed_at != absent and s.observed_at < s.now) {
-        if (n > 0) { buf[n] = ' '; n += 1; }
+        if (n > 0) try put(buf, &n, ' ');
         n += (try std.fmt.bufPrint(buf[n..], "!obs={d}", .{s.observed_at})).len;
     }
     return buf[0..n];
@@ -667,6 +671,66 @@ test "stateKey carries percentages and resets" {
 
 test "shouldWrite records the first sample" {
     try std.testing.expect(shouldWrite(null, 1000, "7d=10", 300));
+}
+
+test "formatLine and stateKey never write past a buffer the field before filled" {
+    const s: Sample = .{ .now = 1000, .source = "claude", .windows = &claude_windows, .observed_at = 900 };
+    // Each buffer ends exactly where a separator would go.
+    var after_stamp: ["1000".len]u8 = undefined;
+    try std.testing.expectError(error.NoSpaceLeft, formatLine(&after_stamp, s));
+    var after_field: ["5h=4@1789942200".len]u8 = undefined;
+    try std.testing.expectError(error.NoSpaceLeft, stateKey(&after_field, s));
+    var after_key: ["5h=4@1789942200 7d=47@1790434800".len]u8 = undefined;
+    try std.testing.expectError(error.NoSpaceLeft, stateKey(&after_key, s));
+    var after_line: ["1000\t5h=4@1789942200\t7d=47@1790434800".len]u8 = undefined;
+    try std.testing.expectError(error.NoSpaceLeft, formatLine(&after_line, s));
+    // A line also needs room for its newline.
+    try std.testing.expectError(error.NoSpaceLeft, formatLine(after_line[0 .. after_line.len - 1], .{ .now = 1000, .source = "claude", .windows = &claude_windows }));
+    // Given the room, both hold the whole sample.
+    var roomy: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("1000\t5h=4@1789942200\t7d=47@1790434800\t!obs=900\n", try formatLine(&roomy, s));
+    try std.testing.expectEqualStrings("5h=4@1789942200 7d=47@1790434800 !obs=900", try stateKey(&roomy, s));
+}
+
+test "a state percentage outside 0 to 100 is no state" {
+    var prev_buf: [max_windows]Window = undefined;
+    var out: [max_windows]Window = undefined;
+    const incoming = [_]Window{.{ .name = "7d", .pct = 11, .reset = 99999 }};
+    const s: Sample = .{ .now = 4000, .source = "claude", .windows = &incoming };
+    // A sound state carries the window the sample lacks.
+    try std.testing.expectEqual(@as(usize, 2), reconcileState(s, "1000\t5h=90@9000 7d=10@99999", &prev_buf, &out).windows.len);
+    for ([_][]const u8{ "1000\t5h=101@9000 7d=10@99999", "1000\t5h=-2@9000 7d=10@99999", "1000\t5h=99999999999999999999@9000" }) |damaged| {
+        try std.testing.expectEqual(@as(usize, 1), reconcileState(s, damaged, &prev_buf, &out).windows.len);
+    }
+    // A percentage in range is read whatever its length.
+    try std.testing.expectEqual(@as(usize, 2), reconcileState(s, "1000\t5h=010@9000 7d=10@99999", &prev_buf, &out).windows.len);
+}
+
+test "record survives a state whose reconciled key fills its buffer exactly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    // Seven windows the sample does not name are carried after its `5h` (the
+    // eighth slot), each a 30-character name and two 19-digit numbers: that key
+    // is `max_windows * (max_name_len + 32)` bytes, and the next thing written
+    // is the space before `!obs`.
+    var state: std.ArrayList(u8) = .empty;
+    try state.appendSlice(a, "990\t");
+    for ("abcdefg", 0..) |c, i| {
+        if (i > 0) try state.append(a, ' ');
+        try state.appendSlice(a, &@as([30]u8, @splat(c)));
+        try state.appendSlice(a, "=9223372036854775807@9223372036854775807");
+    }
+    try std.testing.expectEqual(@as(usize, max_windows * (max_name_len + 32)), (try std.fmt.allocPrint(a, "5h=4@1789942200 {s}", .{state.items[4..]})).len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "quota-claude.state", .data = state.items });
+    record(a, io, dir, .{ .now = 1000, .source = "claude", .windows = &claude_windows }, 300);
+    // Out of range is no state, so the sample lands plainly.
+    try std.testing.expectEqualStrings("1000\t5h=4@1789942200\t7d=47@1790434800\n", try tmp.dir.readFileAlloc(io, "quota-claude.log", a, .limited(4096)));
 }
 
 test "shouldWrite records a moved percentage immediately" {
