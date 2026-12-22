@@ -61,6 +61,7 @@ const sources = [_]struct { name: []const u8, text: [:0]const u8 }{
     .{ .name = "codex_e2e.zig", .text = @embedFile("codex_e2e.zig") },
     .{ .name = "codex_peek.zig", .text = @embedFile("codex_peek.zig") },
     .{ .name = "codex_quota.zig", .text = @embedFile("codex_quota.zig") },
+    .{ .name = "codex_reset.zig", .text = @embedFile("codex_reset.zig") },
     .{ .name = "db.zig", .text = @embedFile("db.zig") },
     .{ .name = "db_e2e.zig", .text = @embedFile("db_e2e.zig") },
     .{ .name = "db_main.zig", .text = @embedFile("db_main.zig") },

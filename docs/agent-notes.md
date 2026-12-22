@@ -48,6 +48,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/stdio.zig` | stdout and stderr as Windows needs them driven: mode-checked handles, and a quiet exit once the reader is gone |
 | `src/quota.zig` | appends each source's quota samples to its own durable log, deduped, under a lock on the state file |
 | `src/codex_quota.zig` | `gaze codex-quota`: the JSON-RPC collector. Never on the render path |
+| `src/codex_reset.zig` | `gaze codex-reset`: hoots an unscheduled Codex reset seen in its log, and new forum topics about one. Run by a job, never on the render path |
 | `src/agy_quota.zig` | `gaze agy-quota`: asks `agy usage --json` and records the Gemini windows. Never on the render path |
 | `src/zai_quota.zig` | `gaze zai-quota`: fetches the Z AI credit-usage endpoint. Never on the render path |
 | `src/codex_peek.zig` | Codex's limits, read from its session transcripts. Cached |

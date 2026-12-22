@@ -20,6 +20,7 @@ const hoot_mod = @import("hoot.zig");
 const quota_mod = @import("quota.zig");
 const cache = @import("cache.zig");
 const codex_quota = @import("codex_quota.zig");
+const codex_reset = @import("codex_reset.zig");
 const agy_quota = @import("agy_quota.zig");
 const zai_quota = @import("zai_quota.zig");
 const quota_report = @import("quota_report.zig");
@@ -201,6 +202,9 @@ fn statusLine(init: std.process.Init, out_fw: *Io.File.Writer) !void {
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "zai-quota")) {
         return zai_quota.run(init, args[2..]);
+    }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "codex-reset")) {
+        return codex_reset.run(init, args[2..]);
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "quota")) {
         return quota_report.run(init, args[2..]);
@@ -1103,6 +1107,7 @@ fn numAt(root: std.json.Value, path: []const []const u8) ?f64 {
 test {
     _ = hoot_mod;
     _ = codex_quota;
+    _ = codex_reset;
     _ = agy_quota;
     _ = zai_quota;
     _ = quota_report;

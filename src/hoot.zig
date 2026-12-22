@@ -104,6 +104,16 @@ pub fn warnCacheCold(
 /// A send toasts, so it gets longer than a count; it runs once an hour at most.
 const send_timeout_ms = 3000;
 
+/// One `hoot send`, best effort: a missing or failing hoot is silent.
+pub fn send(arena: std.mem.Allocator, io: Io, msg: []const u8, tag: []const u8, level: []const u8) void {
+    _ = std.process.run(arena, io, .{
+        .argv = &.{ "hoot", "send", msg, "--tag", tag, "--level", level },
+        .stdout_limit = .limited(1024),
+        .stderr_limit = .limited(1024),
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(send_timeout_ms), .clock = .awake } },
+    }) catch {};
+}
+
 test "coldSoon warns inside the lead, only for a TTL well above it" {
     try std.testing.expect(coldSoon(1000, 1000 + 600, 3600, 600));
     try std.testing.expect(coldSoon(1000, 1000 + 1, 3600, 600));

@@ -391,6 +391,28 @@ writes a fabricated zero. Nothing installs it as an autostart task.
 Run it from your normal user terminal: an agent sandbox may lack access to
 Codex's runtime even when it can read project files.
 
+### `gaze codex-reset`: early warning of a Codex reset
+
+Meant for a job every 30 minutes, never the status line. It hoots (warn, tag
+`gaze`) once per event and prints the message:
+
+- an unscheduled reset in `quota-codex.log`: a window that was at least 5%
+  used reads ~0% (at most 1%) before its previous reading's reset. With no state
+  yet, only a drop in the last 24 hours counts; `codex-reset.state` remembers
+  the last one reported.
+- new topics on community.openai.com whose title mentions a reset, from its
+  search JSON for "codex reset". `codex-reset-seen.txt` keeps the last 500
+  topic URLs; the first run fills it without hooting.
+
+```
+gaze codex-reset                  both checks
+gaze codex-reset --no-news        only the log check, no network
+gaze codex-reset --input s.json   check a saved search response
+gaze codex-reset --help           every option
+```
+
+A failed check is reported on stderr and exits 1; the other check still runs.
+
 ### Z AI
 
 `gaze zai-quota` (and `gaze quota`'s automatic refresh) reads the GLM coding
