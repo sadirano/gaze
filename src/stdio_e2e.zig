@@ -1,5 +1,6 @@
 //! The real executables, writing to a reader that is already gone.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const stdio = @import("stdio.zig");
 
@@ -63,23 +64,25 @@ pub fn main(init: std.process.Init) !void {
     try init.environ_map.put("GAZE_SOURCES", "claude");
     const env = init.environ_map;
 
-    // The check has to tell the two pipe modes apart on real handles. std opens
-    // a child's stdout and stderr pipes for overlapped I/O on this side, and
-    // its stdin pipe synchronously.
-    var probe = try std.process.spawn(io, .{
-        .argv = &.{ gaze, "--version" },
-        .environ_map = env,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .create_no_window = true,
-    });
-    const opened_overlapped = stdio.withMode(probe.stdout.?).flags.nonblocking and stdio.withMode(probe.stderr.?).flags.nonblocking;
-    const opened_synchronous = !stdio.withMode(probe.stdin.?).flags.nonblocking;
-    probe.stdin.?.close(io);
-    probe.stdin = null;
-    _ = try probe.wait(io);
-    if (!opened_overlapped or !opened_synchronous) return error.ModeUnnoticed;
+    if (builtin.os.tag == .windows) {
+        // std opens the parent ends of stdout and stderr for overlapped I/O,
+        // and stdin synchronously.
+        var probe = try std.process.spawn(io, .{
+            .argv = &.{ gaze, "--version" },
+            .environ_map = env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .create_no_window = true,
+        });
+        defer probe.kill(io);
+        const opened_overlapped = stdio.withMode(probe.stdout.?).flags.nonblocking and stdio.withMode(probe.stderr.?).flags.nonblocking;
+        const opened_synchronous = !stdio.withMode(probe.stdin.?).flags.nonblocking;
+        probe.stdin.?.close(io);
+        probe.stdin = null;
+        _ = try probe.wait(io);
+        if (!opened_overlapped or !opened_synchronous) return error.ModeUnnoticed;
+    }
 
     var count: usize = 0;
     for ([_][]const []const u8{
