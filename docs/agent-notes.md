@@ -25,9 +25,9 @@ Before adding anything, know what it costs:
 
 - Arithmetic on the parsed payload is free. Add freely.
 - **A process spawn costs 25-40ms on Windows** - roughly 5x the entire rest of
-  the render. Only two exist (`git status`, and `hoot count` when the opt-in
-  hoot badge is on) and both are behind the interval cache in `cache.zig` for
-  exactly that reason. A failed poll is cached like a success, and both run
+  the render. Only three exist (`git status`, and `hoot count` and `may badge`
+  when their opt-in badges are on) and all are behind the interval cache in `cache.zig` for
+  exactly that reason. A failed poll is cached like a success, and each runs
   under a deadline, so a missing or hung binary cannot cost every render.
 - Reading a small file is ~0.1ms. That is why the branch comes from
   `.git/HEAD` directly rather than from `git`.
@@ -43,6 +43,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/git.zig` | `.git` discovery (dir, and the `gitdir:` file form) + branch from HEAD |
 | `src/dirty.zig` | the `git status` call, behind the cache |
 | `src/hoot.zig` | the `hoot count` call, behind the cache |
+| `src/may.zig` | the `may badge` call (stock vs the weekly reset), behind the cache |
 | `src/cache.zig` | `<unix seconds> <value>` one-line cache in the temp dir |
 | `src/child.zig` | a collector's child process: no window, and on Windows in a job that ends with gaze |
 | `src/stdio.zig` | stdout and stderr as Windows needs them driven: mode-checked handles, and a quiet exit once the reader is gone |

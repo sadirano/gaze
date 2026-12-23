@@ -7,7 +7,7 @@
 //!
 //! Renders:
 //!   (<alias>) <rel-path> > <model>  <branch> <clean|*dirty>  [hoot <n>]
-//!   <5h%> / <7d%>  #<context%>  @<cached>  $<cost>  +<add>/-<del>  <dur>  <clock>
+//!   <5h%> / <7d%>  [stock <days>]  #<context%>  @<cached>  $<cost>  +<add>/-<del>  <dur>  <clock>
 //!
 //! Every segment is optional and simply absent when its data is missing, so a
 //! payload with fewer fields renders a shorter line rather than an error.
@@ -17,6 +17,7 @@ const Io = std.Io;
 const git = @import("git.zig");
 const dirty_mod = @import("dirty.zig");
 const hoot_mod = @import("hoot.zig");
+const may_mod = @import("may.zig");
 const quota_mod = @import("quota.zig");
 const cache = @import("cache.zig");
 const codex_quota = @import("codex_quota.zig");
@@ -54,6 +55,13 @@ const usage =
     \\  --hoot-ttl <seconds>   how often to re-check that count
     \\                         (default 10; 0 re-checks on every render)
     \\  --no-hoot              never check hoot, even with GAZE_HOOT=1
+    \\  --may                  show may's ready-work stock after the quota levels:
+    \\                         `stock 1.5d`, plus `short 2.3d` when it runs out
+    \\                         before the weekly reset (off by default; needs
+    \\                         `may` on PATH)
+    \\  --may-ttl <seconds>    how often to re-ask may (default 60; 0 re-asks on
+    \\                         every render)
+    \\  --no-may               never ask may, even with GAZE_MAY=1
     \\  --cache-warn <minutes> with hoot on, hoot once when the prompt cache has
     \\                         this long left (default 10; 0 never)
     \\  --no-quota-log         write no quota log at all: neither this tool's
@@ -75,9 +83,9 @@ const usage =
     \\  -V, --version          print the version
     \\  -h, --help             this text
     \\
-    \\GAZE_DIRTY_TTL, GAZE_HOOT_TTL, GAZE_CODEX_TTL, GAZE_PACE_TTL, GAZE_CACHE_WARN
-    \\and GAZE_SOURCE set the same intervals and name, and GAZE_HOOT=1 turns the hoot badge on;
-    \\flags win.
+    \\GAZE_DIRTY_TTL, GAZE_HOOT_TTL, GAZE_MAY_TTL, GAZE_CODEX_TTL, GAZE_PACE_TTL,
+    \\GAZE_CACHE_WARN and GAZE_SOURCE set the same intervals and name, GAZE_HOOT=1
+    \\turns the hoot badge on and GAZE_MAY=1 the may badge; flags win.
     \\
     \\Each of this tool's quota levels carries a pace glyph: `=` on an even burn,
     \\`-` behind, `+` ahead. Weekly `--` means one more skipped 5h window and the
@@ -148,12 +156,19 @@ const default_codex_ttl_s: u32 = 60;
 /// itself is recomputed from the live payload on every render.
 const default_pace_ttl_s: u32 = 600;
 
+/// How often may's stock badge is re-asked. Stock moves when work is filed or
+/// the week is spent, and the ask costs two spawns (may, then `gaze quota`).
+const default_may_ttl_s: u32 = 60;
+
 const Config = struct {
     dirty_ttl_s: u32 = default_ttl_s,
     hoot_ttl_s: u32 = default_ttl_s,
     check_dirty: bool = true,
     /// hoot is an optional notifier; its badge is opt-in.
     check_hoot: bool = false,
+    /// may is an optional work list; its stock badge is opt-in.
+    check_may: bool = false,
+    may_ttl_s: u32 = default_may_ttl_s,
     quota_log: bool = true,
     quota_interval_s: i64 = default_quota_interval_s,
     /// Which tool's log this render belongs in. Normally inferred from the
@@ -259,10 +274,12 @@ fn parseArgs(
     // Env first so an explicit flag can override it.
     if (envTtl(env, "GAZE_DIRTY_TTL")) |n| cfg.dirty_ttl_s = n;
     if (envTtl(env, "GAZE_HOOT_TTL")) |n| cfg.hoot_ttl_s = n;
+    if (envTtl(env, "GAZE_MAY_TTL")) |n| cfg.may_ttl_s = n;
     if (envTtl(env, "GAZE_CODEX_TTL")) |n| cfg.codex_ttl_s = n;
     if (envTtl(env, "GAZE_PACE_TTL")) |n| cfg.pace_ttl_s = n;
     if (envTtl(env, "GAZE_CACHE_WARN")) |n| cfg.cache_warn_min = n;
     if (env.get("GAZE_HOOT")) |v| cfg.check_hoot = std.mem.eql(u8, std.mem.trim(u8, v, " \t"), "1");
+    if (env.get("GAZE_MAY")) |v| cfg.check_may = std.mem.eql(u8, std.mem.trim(u8, v, " \t"), "1");
     if (env.get("GAZE_PEER_PACE")) |v| cfg.peer_pace = std.mem.eql(u8, std.mem.trim(u8, v, " \t"), "1");
     // A malformed GAZE_SOURCES degrades to auto: the line never errors on env.
     // The line has its own list; without one it follows the report's.
@@ -288,6 +305,14 @@ fn parseArgs(
             cfg.check_hoot = false;
             continue;
         }
+        if (std.mem.eql(u8, a, "--may")) {
+            cfg.check_may = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--no-may")) {
+            cfg.check_may = false;
+            continue;
+        }
         if (std.mem.eql(u8, a, "--no-quota-log")) {
             cfg.quota_log = false;
             continue;
@@ -310,6 +335,10 @@ fn parseArgs(
         }
         if (try ttlFlag(args, &i, "--hoot-ttl")) |n| {
             cfg.hoot_ttl_s = n;
+            continue;
+        }
+        if (try ttlFlag(args, &i, "--may-ttl")) |n| {
+            cfg.may_ttl_s = n;
             continue;
         }
         if (try ttlFlag(args, &i, "--codex-ttl")) |n| {
@@ -522,6 +551,16 @@ fn render(
         }
         try quotaSeg(arena, line, now, w, glyphs[wi]);
         group = g;
+    }
+
+    // --- may's ready-work stock, opt-in, next to the weekly level ---
+    // The ready work against the week that is left: when it runs out first,
+    // quota will expire unspent, so the shortfall is drawn as a warning.
+    if (cfg.check_may) {
+        if (may_mod.badge(arena, io, cfg.may_ttl_s, tmpDir(env), source, now)) |text| {
+            try line.seg();
+            try line.color(if (may_mod.short(text)) "1;31" else "90", text);
+        }
     }
 
     // The weekly allowance does not roll over, so pace matters as much as level
@@ -1106,6 +1145,7 @@ fn numAt(root: std.json.Value, path: []const []const u8) ?f64 {
 // when something in the test root references it.
 test {
     _ = hoot_mod;
+    _ = may_mod;
     _ = codex_quota;
     _ = codex_reset;
     _ = agy_quota;
@@ -1130,6 +1170,21 @@ test "the hoot badge is opt-in, and --no-hoot wins over the environment" {
     try env.put("GAZE_HOOT", "1");
     try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env)).?.check_hoot);
     try std.testing.expect(!(try parseArgs(a.allocator(), &.{"--no-hoot"}, &env)).?.check_hoot);
+}
+
+test "the may badge is opt-in, and --no-may wins over the environment" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    var env: std.process.Environ.Map = .init(a.allocator());
+    try std.testing.expect(!(try parseArgs(a.allocator(), &.{}, &env)).?.check_may);
+    try std.testing.expect((try parseArgs(a.allocator(), &.{"--may"}, &env)).?.check_may);
+    try std.testing.expectEqual(@as(u32, 5), (try parseArgs(a.allocator(), &.{"--may-ttl=5"}, &env)).?.may_ttl_s);
+    try env.put("GAZE_MAY", "1");
+    try env.put("GAZE_MAY_TTL", "7");
+    const from_env = (try parseArgs(a.allocator(), &.{}, &env)).?;
+    try std.testing.expect(from_env.check_may);
+    try std.testing.expectEqual(@as(u32, 7), from_env.may_ttl_s);
+    try std.testing.expect(!(try parseArgs(a.allocator(), &.{"--no-may"}, &env)).?.check_may);
 }
 
 test "peer pace is opt-in" {
@@ -1519,6 +1574,49 @@ test "render keeps payload text from reaching the terminal as controls" {
     try std.testing.expect(std.mem.indexOf(u8, out, "M?[2J?1m") != null);
     // gaze's own coloring still gets through.
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[35m") != null);
+}
+
+test "render puts may's stock right after the weekly level, red when short" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const arena = a.allocator();
+    const io = std.testing.io;
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("TEMP", dir);
+    try env.put("GAZE_QUOTA_DIR", dir);
+    // A fresh cache entry, so the render never spawns may.
+    try cache.write(io, try cache.pathFor(arena, dir, "may", "claude"), "stock 0.5d short 2.3d", cache.nowSeconds(io));
+
+    const payload = "{\"model\":{\"display_name\":\"M\"},\"rate_limits\":{\"seven_day\":{\"used_percentage\":47},\"five_hour\":{\"used_percentage\":3}},\"context_window\":{\"used_percentage\":12}}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, payload, .{});
+    const buf = try arena.alloc(u8, 4096);
+    var w: Io.Writer = .fixed(buf);
+    var line: Line = .{ .w = &w };
+    const cfg: Config = .{ .check_dirty = false, .quota_log = false, .peers = false, .pace = false, .check_may = true };
+    try render(arena, io, &line, parsed.value, cfg, &env);
+    const out = w.buffered();
+    const weekly = std.mem.indexOf(u8, out, "47%").?;
+    const stock = std.mem.indexOf(u8, out, "\x1b[1;31mstock 0.5d short 2.3d\x1b[0m").?;
+    const context = std.mem.indexOf(u8, out, "#12%").?;
+    try std.testing.expect(weekly < stock and stock < context);
+
+    // Off, or a cached failure: no segment at all.
+    var w2: Io.Writer = .fixed(buf);
+    var off: Line = .{ .w = &w2 };
+    var cfg_off = cfg;
+    cfg_off.check_may = false;
+    try render(arena, io, &off, parsed.value, cfg_off, &env);
+    try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "stock") == null);
+
+    try cache.write(io, try cache.pathFor(arena, dir, "may", "claude"), "-", cache.nowSeconds(io));
+    var w3: Io.Writer = .fixed(buf);
+    var failed_line: Line = .{ .w = &w3 };
+    try render(arena, io, &failed_line, parsed.value, cfg, &env);
+    try std.testing.expect(std.mem.indexOf(u8, w3.buffered(), "stock") == null);
 }
 
 test "writeClean leaves ordinary UTF-8 alone" {

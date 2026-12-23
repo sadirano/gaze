@@ -130,6 +130,12 @@ Left to right, each one absent when its data is missing or zero:
 - **`🦉n`** - opt-in (`--hoot` or `GAZE_HOOT=1`): the unseen count reported by
   `hoot count`. hoot is the author's notifier and is not published yet; without
   it on PATH the segment simply stays hidden, as it does when the count is zero.
+- **`stock 1.5d`** - opt-in (`--may` or `GAZE_MAY=1`), right after the quota
+  levels: `may badge --who <tool>`, the days of ready work in the author's
+  `may` work list against the weekly reset. `+` means some work is unestimated;
+  ` short 2.3d` (bold red) means the work runs out before the week does. Polled
+  every 60s behind the cache (1.5s deadline); hidden when may is missing, has
+  no `badge`, or answers `stock ?`.
 - **`5h% / 7d%`** - the allowance windows the payload carries, as percentage
   used, with time until reset, red past 80%. Claude Code sends those two;
   Antigravity sends its own buckets and they render the same way. All of them
@@ -185,6 +191,9 @@ is a single short file, so it is always current and effectively free.
 --hoot                  show the hoot unseen count (off by default)
 --hoot-ttl <seconds>    how often to re-check hoot     (default 10; 0 = every render)
 --no-hoot               never check hoot, even with GAZE_HOOT=1
+--may                   show may's ready-work stock after the quota levels (off by default)
+--may-ttl <seconds>     how often to re-ask may        (default 60; 0 = every render)
+--no-may                never ask may, even with GAZE_MAY=1
 --cache-warn <minutes>  with hoot on, hoot once when the prompt cache has
                         this long left (default 10; 0 = never)
 --no-quota-log          write no quota log at all, including Codex's
@@ -200,9 +209,9 @@ is a single short file, so it is always current and effectively free.
 -h, --help
 ```
 
-`GAZE_DIRTY_TTL`, `GAZE_HOOT_TTL`, `GAZE_CODEX_TTL`, `GAZE_PACE_TTL`,
+`GAZE_DIRTY_TTL`, `GAZE_HOOT_TTL`, `GAZE_MAY_TTL`, `GAZE_CODEX_TTL`, `GAZE_PACE_TTL`,
 `GAZE_CACHE_WARN` and `GAZE_SOURCE` set the same intervals and name; `GAZE_HOOT=1` turns the hoot
-badge on and `GAZE_PEER_PACE=1` the peer pace glyphs; flags win. Both `--dirty-ttl 5` and `--dirty-ttl=5` are accepted, the
+badge on, `GAZE_MAY=1` the may badge and `GAZE_PEER_PACE=1` the peer pace glyphs; flags win. Both `--dirty-ttl 5` and `--dirty-ttl=5` are accepted, the
 latter because it reads better inside a `settings.json` command string.
 
 Turning the dirty check off (`--no-dirty`) renders in 7.0ms - the same as
