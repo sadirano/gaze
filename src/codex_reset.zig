@@ -49,6 +49,8 @@ pub const lookback_s: i64 = 86400;
 /// The seen list keeps this many URLs, newest last.
 const max_seen = 500;
 const max_log_tail: u64 = 1 << 20;
+/// A search reply larger than this fails the read as soon as it passes it.
+const max_reply: usize = 4 << 20;
 
 const Options = struct {
     news: bool = true,
@@ -173,11 +175,30 @@ pub fn checkLog(a: Allocator, io: Io, dir: []const u8, now: i64, notify: NotifyF
     // State first: a failing hoot costs one missed alert, never a repeat
     // alert every 30 minutes.
     var buf: [32]u8 = undefined;
-    try Io.Dir.cwd().createDirPath(io, dir);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = state_path, .data = try std.fmt.bufPrint(&buf, "{d}\n", .{drop.ts}) });
+    try writeAtomic(a, io, dir, state_path, try std.fmt.bufPrint(&buf, "{d}\n", .{drop.ts}));
     const early_h = @divTrunc(drop.scheduled - drop.ts, 3600);
     const msg = try std.fmt.allocPrint(a, "codex: unscheduled reset, {s} {d}% -> ~0% about {d}h before its scheduled reset", .{ drop.window, drop.from_pct, early_h });
     notify(a, io, msg);
+}
+
+/// Replaces `path` through a `.tmp` file and a rename (the pattern of
+/// zai_quota's writeLevel), so a crash leaves the old file or the new one,
+/// never an empty or cut-off one that would read as seeded or as no state.
+fn writeAtomic(a: Allocator, io: Io, dir: []const u8, path: []const u8, data: []const u8) !void {
+    try Io.Dir.cwd().createDirPath(io, dir);
+    const tmp_path = try std.fmt.allocPrint(a, "{s}.tmp", .{path});
+    {
+        const file = try Io.Dir.cwd().createFile(io, tmp_path, .{});
+        defer file.close(io);
+        file.writeStreamingAll(io, data) catch |err| {
+            Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+            return err;
+        };
+    }
+    Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io) catch |err| {
+        Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        return err;
+    };
 }
 
 // ----------------------------------------------------------- the news check
@@ -276,8 +297,7 @@ pub fn checkNews(a: Allocator, io: Io, dir: []const u8, timeout_ms: i64, fetcher
         try text.append(a, '\n');
     }
     // Seen list first, for the same reason as the log state.
-    try Io.Dir.cwd().createDirPath(io, dir);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = seen_path, .data = text.items });
+    try writeAtomic(a, io, dir, seen_path, text.items);
     if (seen_raw == null or fresh.items.len == 0) return;
 
     const first = fresh.items[0];
@@ -292,7 +312,7 @@ var input_path: ?[]const u8 = null;
 
 fn readInput(a: Allocator, io: Io, timeout_ms: i64) anyerror![]const u8 {
     _ = timeout_ms;
-    return Io.Dir.cwd().readFileAlloc(io, input_path.?, a, .limited(4 << 20));
+    return Io.Dir.cwd().readFileAlloc(io, input_path.?, a, .limited(max_reply));
 }
 
 const Reply = struct { status: u16, body: []const u8 };
@@ -312,7 +332,7 @@ fn fetchSearch(a: Allocator, io: Io, timeout_ms: i64) anyerror![]const u8 {
         },
     };
     if (reply.status != 200) return error.HttpStatus;
-    if (reply.body.len == 0 or reply.body.len > 4 << 20) return error.BadPayload;
+    if (reply.body.len == 0) return error.BadPayload;
     return reply.body;
 }
 
@@ -323,15 +343,17 @@ fn waitTimeout(io: Io, ms: i64) Io.Cancelable!void {
 fn doGet(a: Allocator, io: Io) !Reply {
     var client: std.http.Client = .{ .allocator = a, .io = io };
     defer client.deinit();
-    var out: Io.Writer.Allocating = .init(a);
-    const res = try client.fetch(.{
-        .response_writer = &out.writer,
+    // A fixed writer, not an Allocating one: the read fails at the cap
+    // instead of growing until the timeout.
+    var out: Io.Writer = .fixed(try a.alloc(u8, max_reply));
+    const res = client.fetch(.{
+        .response_writer = &out,
         .location = .{ .uri = try std.Uri.parse(search_url) },
         .method = .GET,
         .redirect_behavior = .unhandled,
         .headers = .{ .user_agent = .{ .override = "gaze" } },
-    });
-    return .{ .status = @intFromEnum(res.status), .body = out.written() };
+    }) catch |err| return if (err == error.WriteFailed) error.ReplyTooLarge else err;
+    return .{ .status = @intFromEnum(res.status), .body = out.buffered() };
 }
 
 // ------------------------------------------------------------------- tests
@@ -468,4 +490,115 @@ test "checkNews seeds silently, then hoots once per run with new topics" {
     try std.testing.expectEqual(@as(usize, 1), note_count);
     const seen = try tmp.dir.readFileAlloc(io, "codex-reset-seen.txt", a, .limited(4096));
     try std.testing.expectEqualStrings("https://community.openai.com/t/weekly-reset-moved/10\nhttps://community.openai.com/t/codex-limits-reset-early/30\n", seen);
+}
+
+test "checkNews trims the seen list to the newest 500 URLs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpPath(a, &tmp, io);
+
+    var old: std.ArrayList(u8) = .empty;
+    for (0..max_seen) |n| try old.print(a, "https://community.openai.com/t/old/{d}\n", .{n});
+    try tmp.dir.writeFile(io, .{ .sub_path = "codex-reset-seen.txt", .data = old.items });
+
+    note_count = 0;
+    fixture_body =
+        \\{"topics":[{"id":10,"slug":"weekly-reset-moved","title":"Weekly reset moved"}]}
+    ;
+    try checkNews(a, io, dir, 1000, fakeFetch, recordNote);
+    try std.testing.expectEqual(@as(usize, 1), note_count);
+    const seen = try tmp.dir.readFileAlloc(io, "codex-reset-seen.txt", a, .limited(1 << 20));
+    try std.testing.expectEqual(@as(usize, max_seen), std.mem.count(u8, seen, "\n"));
+    try std.testing.expect(std.mem.startsWith(u8, seen, "https://community.openai.com/t/old/1\n"));
+    try std.testing.expect(std.mem.endsWith(u8, seen, "https://community.openai.com/t/weekly-reset-moved/10\n"));
+    // The write went through a .tmp file that the rename consumed.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "codex-reset-seen.txt.tmp", .{}));
+}
+
+test "checkNews treats an empty seen file as seeded and keeps corrupt lines as unknown URLs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    fixture_body =
+        \\{"topics":[{"id":10,"slug":"weekly-reset-moved","title":"Weekly reset moved"}]}
+    ;
+    const url = "https://community.openai.com/t/weekly-reset-moved/10";
+
+    // Empty: a run that found nothing writes an empty list, so it is seeded
+    // and the first topic hoots.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmpPath(a, &tmp, io);
+        try tmp.dir.writeFile(io, .{ .sub_path = "codex-reset-seen.txt", .data = "" });
+        note_count = 0;
+        try checkNews(a, io, dir, 1000, fakeFetch, recordNote);
+        try std.testing.expectEqual(@as(usize, 1), note_count);
+        const seen = try tmp.dir.readFileAlloc(io, "codex-reset-seen.txt", a, .limited(4096));
+        try std.testing.expectEqualStrings(url ++ "\n", seen);
+    }
+    // Corrupt: garbage and binary lines match nothing; the topic hoots once
+    // and the next run is quiet.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmpPath(a, &tmp, io);
+        try tmp.dir.writeFile(io, .{ .sub_path = "codex-reset-seen.txt", .data = "\x00\xff garbage\r\nhttps://community.openai.com/t/weekly-reset-mo" });
+        note_count = 0;
+        try checkNews(a, io, dir, 1000, fakeFetch, recordNote);
+        try std.testing.expectEqual(@as(usize, 1), note_count);
+        try checkNews(a, io, dir, 1000, fakeFetch, recordNote);
+        try std.testing.expectEqual(@as(usize, 1), note_count);
+        const seen = try tmp.dir.readFileAlloc(io, "codex-reset-seen.txt", a, .limited(4096));
+        try std.testing.expect(std.mem.endsWith(u8, seen, "\n" ++ url ++ "\n"));
+    }
+}
+
+test "checkLog reads an empty or corrupt state as none and falls back to the lookback" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    for ([_][]const u8{ "", "not a number\n", "\x00\xff\xfe" }) |state| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmpPath(a, &tmp, io);
+        try tmp.dir.writeFile(io, .{ .sub_path = "quota-codex.log", .data = "1000\t5h=40@9000\t7d=60@500000\n" ++
+            "2000\t5h=0@20000\t7d=0@600000\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "codex-reset.state", .data = state });
+        note_count = 0;
+        // Older than the lookback: still silent.
+        try checkLog(a, io, dir, 2000 + lookback_s + 1, recordNote);
+        try std.testing.expectEqual(@as(usize, 0), note_count);
+        // Within it: one hoot, and the state is rewritten whole.
+        try checkLog(a, io, dir, 3000, recordNote);
+        try std.testing.expectEqual(@as(usize, 1), note_count);
+        const written = try tmp.dir.readFileAlloc(io, "codex-reset.state", a, .limited(64));
+        try std.testing.expectEqualStrings("2000\n", written);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "codex-reset.state.tmp", .{}));
+        try checkLog(a, io, dir, 4000, recordNote);
+        try std.testing.expectEqual(@as(usize, 1), note_count);
+    }
+}
+
+test "parseHits reduces a multi-byte UTF-8 title to ASCII within 100 bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each byte of a multi-byte sequence becomes one '?'. The long title is
+    // 24 bytes, 74 x, then 3-byte CJK characters, so the 100-byte cut lands
+    // inside one and must not leave a partial sequence behind.
+    const long = "R\u{e9}initialisation reset " ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ "\u{30ea}\u{30bb}\u{30c3}\u{30c8}";
+    const raw = try std.fmt.allocPrint(a, "{{\"topics\":[{{\"id\":7,\"slug\":\"cafe-reset\",\"title\":\"Caf\u{e9} reset \u{1f600}\"}},{{\"id\":8,\"slug\":\"long\",\"title\":\"{s}\"}}]}}", .{long});
+    const hits = try parseHits(a, raw);
+    try std.testing.expectEqual(@as(usize, 2), hits.len);
+    try std.testing.expectEqualStrings("Caf?? reset ????", hits[0].title);
+    try std.testing.expectEqual(@as(usize, 100), hits[1].title.len);
+    for (hits) |h| for (h.title) |c| try std.testing.expect(c >= 0x20 and c < 0x7f);
+    try std.testing.expect(std.mem.startsWith(u8, hits[1].title, "R??initialisation reset "));
 }

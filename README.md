@@ -412,6 +412,19 @@ gaze codex-reset --help           every option
 ```
 
 A failed check is reported on stderr and exits 1; the other check still runs.
+Both state files are replaced through a `.tmp` file and a rename, and a
+search reply over 4 MiB fails the read.
+
+Known limits, accepted:
+
+- **Clock skew.** A log row's time comes from the local clock and the reset
+  time from Codex's server, with 120 s of slack. A local clock more than two
+  minutes slow can log a scheduled reset just before that slack and hoot it
+  as early.
+- **One event per row.** When 5h and 7d both drop in the same row, only the
+  7d drop is reported; with several drops in one run, only the newest hoots.
+- **No lock.** Two overlapping runs can both hoot the same event. With a job
+  every 30 minutes that needs one run to outlast the interval.
 
 ### Z AI
 
