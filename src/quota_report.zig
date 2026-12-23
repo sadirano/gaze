@@ -301,13 +301,17 @@ fn measure(a: Allocator, rows: Rows, spec: Spec, now: i64, hours: f64, tight: f6
 }
 
 fn measureWithPlan(a: Allocator, rows: Rows, spec: Spec, now: i64, hours: f64, tight: f64, offset: i64, configured: ?pace_mod.Plan) !Bucket {
-    // The newest row with a usable weekly reading anchors the bucket. Its 5h
-    // reading is taken from that same row or not at all: an older 5h (or an
-    // older weekly behind a weekly-less newest row) is never revived.
+    // The newest row that itself stated a usable weekly reading anchors the
+    // bucket, and the sample age is that row's. A weekly reconciliation
+    // carried onto a later row never makes that row the newest: its age
+    // would be the later row's, and its 5h would read as missing. The 5h is
+    // taken from the anchoring row or not at all, so an older 5h is never
+    // revived beside a newer weekly.
     var latest: ?Row = null;
     var i = rows.len;
     while (i > 0) {
         i -= 1;
+        if (!rows[i].present[spec.weekly]) continue;
         if (usableReading(spec, rows[i].fields[spec.weekly]) == null) continue;
         latest = rows[i];
         break;
@@ -949,11 +953,72 @@ test "readLogTail never shows a 5h reading reconciliation carried forward" {
     try std.testing.expect(std.mem.startsWith(u8, try briefSampled(a, b), "claude/claude 5h=- wk=20% "));
     try std.testing.expect(std.mem.indexOf(u8, try sampledText(a, false, 1200, 0, b), "   -  no reading in the latest sample\n") != null);
 
-    // A row that does state its 5h is still reported, carried weekly and all.
+    // A newest row that states only its 5h does not anchor the bucket on a
+    // carried weekly: the last row that stated its weekly stands, with its
+    // own 5h and its own age.
     try tmp.dir.writeFile(io, .{ .sub_path = "quota-claude.log", .data = "1000\t5h=60@2000\t7d=10@9000\n1200\t5h=70@2000\n" });
     const stated = (try measure(a, try readLogTail(a, io, dir, "claude", 4096), specs[0], 1200, 24, 60, 0)).sampled;
-    try std.testing.expectEqual(@as(i64, 70), stated.five_hour.?.used);
+    try std.testing.expectEqual(@as(i64, 60), stated.five_hour.?.used);
     try std.testing.expectEqual(@as(i64, 10), stated.weekly.used);
+    try std.testing.expectEqual(@as(i64, 200), stated.sample_age_s);
+}
+
+test "a row that stated no weekly never anchors the bucket on a carried one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    // Another bucket's row, or a row whose fields were all rejected, parses
+    // with nothing present; reconciliation still carries both windows onto it.
+    const tails = [_][]const u8{ "2500\tfast.5h=5@5000\n", "2500\t5h=bad\t7d=bad\n" };
+    for ([_][]const u8{ "codex", "agy" }, [_]usize{ 1, 2 }) |tool, si| {
+        for (tails) |tail| {
+            const head = if (std.mem.eql(u8, tool, "agy")) "1000\tgemini-5h=60@5000\tgemini-weekly=10@600000\n" else "1000\t5h=60@5000\t7d=10@600000\n";
+            const name = try std.fmt.allocPrint(a, "quota-{s}.log", .{tool});
+            try tmp.dir.writeFile(io, .{ .sub_path = name, .data = try std.mem.concat(a, u8, &.{ head, tail }) });
+            const rows = try readLogTail(a, io, dir, tool, 4096);
+            try std.testing.expectEqual(@as(usize, 2), rows.len);
+            const b = (try measure(a, rows, specs[si], 2500, 24, 60, 0)).sampled;
+            try std.testing.expectEqual(@as(i64, 1500), b.sample_age_s);
+            try std.testing.expectEqual(@as(i64, 60), b.five_hour.?.used);
+            try std.testing.expectEqual(@as(i64, 10), b.weekly.used);
+            try std.testing.expectEqual(@as(f64, 0.4), b.blocks.current);
+            const brief = try briefSampled(a, b);
+            try std.testing.expect(std.mem.indexOf(u8, brief, " 5h=60% wk=10% ") != null);
+            const text = try sampledText(a, false, 2500, 0, b);
+            try std.testing.expect(std.mem.indexOf(u8, text, "sampled 25 min ago") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "no reading in the latest sample") == null);
+        }
+    }
+}
+
+test "a resetless weekly never carries an older weekly onto its row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    // The newest row's 7d=40 has no reset and is rejected; reconciliation
+    // carries the ~13.6h-old 7d=20 onto it. That weekly keeps its own age.
+    try tmp.dir.writeFile(io, .{ .sub_path = "quota-claude.log", .data = "1000\t5h=10@9000\t7d=20@600000\n50000\t5h=12@55000\t7d=40\n" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    const rows = try readLogTail(a, io, dir, "claude", 4096);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    const b = (try measure(a, rows, specs[0], 50000, 24, 60, 0)).sampled;
+    try std.testing.expectEqual(@as(i64, 20), b.weekly.used);
+    try std.testing.expectEqual(@as(i64, 49000), b.sample_age_s);
+    // The anchoring row's 5h window ended at 9000: it reads as reset, not as
+    // the newer row's 12%.
+    try std.testing.expect(b.five_hour.?.stale);
+    try std.testing.expectEqual(@as(i64, 0), b.five_hour.?.used);
+    try std.testing.expect(std.mem.startsWith(u8, try briefSampled(a, b), "claude/claude 5h=0% wk=20% "));
+    try std.testing.expect(std.mem.indexOf(u8, try sampledText(a, false, 50000, 0, b), "sampled 816 min ago") != null);
 }
 
 test "zaiSpec weaves the plan level into id, name and the ratio default" {

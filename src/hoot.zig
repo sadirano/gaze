@@ -223,3 +223,33 @@ test "a hoot success replaces the claim, and TTL 0 polls every time" {
     // TTL 0 leaves the shared cache alone.
     try std.testing.expectEqual(@as(?i64, 5), countWith(a, io, 3600, root, CountingPoller{ .calls = &calls, .result = 1 }));
 }
+
+const BreakingPoller = struct {
+    calls: *usize,
+    path: []const u8,
+    io: Io,
+    fn run(self: BreakingPoller) ?i64 {
+        self.calls.* += 1;
+        // The cache goes unwritable mid-poll: the final write fails.
+        Io.Dir.cwd().deleteFile(self.io, self.path) catch {};
+        Io.Dir.cwd().createDir(self.io, self.path, .default_dir) catch {};
+        return 7;
+    }
+};
+
+test "a failed final write still spawns hoot once" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try cache.pathFor(a, root, "hoot", "inbox");
+    var calls: usize = 0;
+    const poller = BreakingPoller{ .calls = &calls, .path = path, .io = io };
+    try std.testing.expectEqual(@as(?i64, 7), countWith(a, io, 3600, root, poller));
+    for (0..50) |_| try std.testing.expectEqual(@as(?i64, null), countWith(a, io, 3600, root, poller));
+    try std.testing.expectEqual(@as(usize, 1), calls);
+}
