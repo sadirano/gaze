@@ -14,6 +14,7 @@ const Io = std.Io;
 const cache = @import("cache.zig");
 const child_mod = @import("child.zig");
 const Environ = std.process.Environ;
+const posix = @import("builtin").os.tag != .windows;
 
 /// Longest a `may badge` may take before the render gives up on it. Longer
 /// than hoot's: it starts `gaze quota` in turn.
@@ -85,6 +86,27 @@ pub fn short(text: []const u8) bool {
     return std.mem.indexOf(u8, text, " short ") != null;
 }
 
+/// Launch workers that have not yet finished, counted until each has handed
+/// its child over or ended and reaped it.
+var launches_running: std.atomic.Value(u32) = .init(0);
+
+/// Blocks until every launch worker has finished. On POSIX a worker owns the
+/// only handle to a late child's process group, so a one-shot gaze calls this
+/// before it exits: leaving earlier would end the worker before it ends that
+/// group. Windows needs no wait: gaze's lifetime job ends the child.
+pub fn drain(io: Io) void {
+    while (true) {
+        const running = launches_running.load(.acquire);
+        if (running == 0) return;
+        io.futexWaitUncancelable(u32, &launches_running.raw, running);
+    }
+}
+
+fn launchFinished(io: Io) void {
+    _ = launches_running.fetchSub(1, .acq_rel);
+    io.futexWake(u32, &launches_running.raw, std.math.maxInt(u32));
+}
+
 /// Launch can block in the OS. Its worker owns its inputs and cleans up a
 /// late child even if the render has already stopped waiting.
 const Launch = struct {
@@ -114,6 +136,7 @@ const Launch = struct {
         threaded.allocator = allocator;
         defer threaded.deinit();
         const io = threaded.io();
+        defer launchFinished(io);
         defer self.release(io);
         defer self.ready.set(io);
         if (expired(io, self.deadline)) return;
@@ -154,7 +177,11 @@ const Launch = struct {
             const owned_who = try allocator.dupe(u8, who);
             errdefer allocator.free(owned_who);
             self.* = .{ .env = child_env, .who = owned_who, .deadline = deadline };
-            const worker = try std.Thread.spawn(.{}, start, .{ self, launch });
+            _ = launches_running.fetchAdd(1, .acq_rel);
+            const worker = std.Thread.spawn(.{}, start, .{ self, launch }) catch |err| {
+                _ = launches_running.fetchSub(1, .acq_rel);
+                return err;
+            };
             worker.detach();
         }
         defer self.release(io);
@@ -183,7 +210,8 @@ fn exchange(arena: std.mem.Allocator, io: Io, child: *child_mod.Child, deadline:
     var buffer: [2]Result = undefined;
     var select = Io.Select(Result).init(io, &buffer);
     // Retain the tree handle while the worker reads and waits. End the tree
-    // before joining the worker so both operations can finish.
+    // before joining the worker so both operations can finish. On POSIX
+    // nothing reaps the leader before this, so its group id is still its own.
     var tree = child.*;
     defer {
         tree.terminate();
@@ -193,7 +221,16 @@ fn exchange(arena: std.mem.Allocator, io: Io, child: *child_mod.Child, deadline:
     try select.concurrent(.reply, readReply, .{ arena, io, child });
     return switch (try select.await()) {
         .reply => |result| {
-            // Successful wait has already reaped the process on POSIX.
+            if (posix) {
+                const output = try result;
+                // readReply ended the group while the exited leader held its
+                // id. The reap below frees that id for reuse.
+                tree.process.id = null;
+                if (!try child.waitSuccessful(io)) return error.MayFailed;
+                if (expired(io, deadline)) return error.Timeout;
+                return output;
+            }
+            // Successful wait has already reaped the process on Windows.
             if (child.process.id == null) tree.process.id = null;
             if (expired(io, deadline)) return error.Timeout;
             return result;
@@ -209,7 +246,9 @@ fn readReply(arena: std.mem.Allocator, io: Io, child: *child_mod.Child) ![]const
     const output = try readStdout(arena, io, child.stdout().?);
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    if (!try child.waitSuccessful(io)) return error.MayFailed;
+    // POSIX: a grandchild such as `gaze quota` can outlive may, so the group
+    // ends as soon as may exits; exchange reaps may afterwards.
+    if (posix) try child.awaitExitAndEndGroup() else if (!try child.waitSuccessful(io)) return error.MayFailed;
     if (!std.mem.endsWith(u8, output, "\n")) return error.IncompleteBadge;
     return output;
 }
@@ -300,6 +339,52 @@ test "the deadline expires during launch and the child environment disables refr
     try std.testing.expect(overrun > -std.time.ns_per_s);
     try LaunchTest.finished.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
     try std.testing.expect(LaunchTest.no_refresh);
+}
+
+const DrainTest = struct {
+    var done: std.atomic.Value(bool) = .init(false);
+
+    fn spawn(io: Io, _: std.process.SpawnOptions) std.process.SpawnError!child_mod.Child {
+        io.sleep(.fromMilliseconds(300), .awake) catch {};
+        done.store(true, .release);
+        return error.FileNotFound;
+    }
+};
+
+test "drain waits for a launch worker the render stopped waiting for" {
+    const io = std.testing.io;
+    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(50) });
+    const env = Environ.Map.init(std.testing.allocator);
+    try std.testing.expectError(error.Timeout, Launch.await(io, "claude", &env, deadline, DrainTest.spawn));
+    try std.testing.expect(!DrainTest.done.load(.acquire));
+    drain(io);
+    try std.testing.expect(DrainTest.done.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), launches_running.load(.acquire));
+}
+
+test "a grandchild left behind by an exited child is killed with its group" {
+    if (!posix) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
+    // The grandchild drops stdout, so may's reply ends while it still runs.
+    var child = try child_mod.spawn(io, .{
+        .argv = &.{ "sh", "-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    const reply = try exchange(arena.allocator(), io, &child, deadline);
+    const grandchild = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, reply, "\n"), 10);
+    // Killed, it lingers only until init reaps it.
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        std.posix.kill(grandchild, @enumFromInt(0)) catch return;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    std.posix.kill(grandchild, std.posix.SIG.KILL) catch {};
+    return error.GrandchildSurvived;
 }
 
 fn launchStock(io: Io, opts: std.process.SpawnOptions) std.process.SpawnError!child_mod.Child {

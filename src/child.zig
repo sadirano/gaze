@@ -45,6 +45,23 @@ pub const Child = struct {
         self.process.kill(io);
     }
 
+    /// POSIX: blocks until the child exits, then ends the rest of its
+    /// process group. The child stays unreaped, so its pid - the group id -
+    /// cannot be reused while the group is signalled; reap it afterwards with
+    /// `waitSuccessful` or `reap`, and only then forget its group.
+    pub fn awaitExitAndEndGroup(self: *Child) !void {
+        if (builtin.os.tag == .windows) @compileError("POSIX only: Windows ends the tree through the job");
+        const pid = self.process.id.?;
+        while (true) {
+            switch (std.posix.errno(posix_wait.exited(pid))) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => return error.Unexpected,
+            }
+        }
+        std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
+    }
+
     pub fn waitSuccessful(self: *Child, io: Io) !bool {
         if (builtin.os.tag == .windows) {
             const handle = self.process.id.?;
@@ -82,6 +99,27 @@ pub fn spawn(io: Io, options: process.SpawnOptions) process.SpawnError!Child {
     }
     return .{ .process = child, .job = job };
 }
+
+/// `waitid(P_PID, pid, WEXITED | WNOWAIT)`, which std does not wrap for libc.
+/// Linux gaze links no libc, so it makes the system call itself.
+const posix_wait = struct {
+    const WEXITED = 4;
+
+    fn exited(pid: std.posix.pid_t) if (builtin.os.tag == .linux) usize else c_int {
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            var info: linux.siginfo_t = undefined;
+            return linux.waitid(.PID, pid, &info, WEXITED | 0x1000000, null);
+        }
+        if (!builtin.os.tag.isDarwin()) @compileError("WNOWAIT is not known for this OS");
+        var info: std.c.siginfo_t = undefined;
+        const P_PID = 1;
+        const WNOWAIT = 0x20;
+        return waitid(P_PID, @intCast(pid), &info, WEXITED | WNOWAIT);
+    }
+
+    extern "c" fn waitid(idtype: c_int, id: c_uint, info: *std.c.siginfo_t, options: c_int) c_int;
+};
 
 const kernel32 = struct {
     extern "kernel32" fn ResumeThread(thread: windows.HANDLE) callconv(.winapi) windows.DWORD;

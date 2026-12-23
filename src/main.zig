@@ -201,6 +201,12 @@ pub fn main(init: std.process.Init) !void {
     // A reader that closed early ends gaze quietly; any other failed write is
     // the error it was.
     statusLine(init, &out_fw) catch |err| return stdio.writeFailed(&out_fw, err);
+    // A may launch that outlived the render still owns a POSIX process group;
+    // gaze must not exit before that group is reaped or killed.
+    if (@import("builtin").os.tag != .windows) {
+        out_fw.interface.flush() catch {};
+        may_mod.drain(io);
+    }
 }
 
 fn statusLine(init: std.process.Init, out_fw: *Io.File.Writer) !void {
