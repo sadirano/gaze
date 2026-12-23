@@ -557,7 +557,7 @@ fn render(
     // The ready work against the week that is left: when it runs out first,
     // quota will expire unspent, so the shortfall is drawn as a warning.
     if (cfg.check_may) {
-        if (may_mod.badge(arena, io, cfg.may_ttl_s, tmpDir(env), source, now)) |text| {
+        if (may_mod.badge(arena, io, cfg.may_ttl_s, tmpDir(env), source, now, env)) |text| {
             try line.seg();
             try line.color(if (may_mod.short(text)) "1;31" else "90", text);
         }

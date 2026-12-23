@@ -4,15 +4,16 @@
 //! `may badge --who <tool>` prints one line, `stock 1.5d` (with `+` when some
 //! ready work has no estimate, and ` short 2.3d` when the ready work runs out
 //! before the weekly reset), and `stock ?` when it cannot tell. It reads may's
-//! SQLite db and runs `gaze quota --json`, so it is a process spawn plus one
-//! more: it goes behind the cache, failures included, and under a deadline.
+//! SQLite db and runs `gaze quota --json`. GAZE_QUOTA_NO_REFRESH=1 makes
+//! that report read logs only. Both processes share the badge deadline.
 //! Stock moves when work is filed or the week is spent, so a minute of lag
 //! costs nothing.
 
 const std = @import("std");
 const Io = std.Io;
 const cache = @import("cache.zig");
-const spawn = @import("child.zig").spawn;
+const child_mod = @import("child.zig");
+const Environ = std.process.Environ;
 
 /// Longest a `may badge` may take before the render gives up on it. Longer
 /// than hoot's: it starts `gaze quota` in turn.
@@ -31,31 +32,52 @@ pub fn badge(
     tmp_dir: []const u8,
     who: []const u8,
     now: i64,
+    env: *const Environ.Map,
 ) ?[]const u8 {
-    const path = cache.pathFor(arena, tmp_dir, "may", who) catch
-        return accept(ask(arena, io, who) catch return null);
+    const path = cache.pathFor(arena, tmp_dir, "may", who) catch return null;
+    if (cache.read(arena, io, path, ttl_s, now)) |v| return accept(v);
 
-    if (ttl_s > 0) {
-        if (cache.read(arena, io, path, ttl_s, now)) |v| return accept(v);
-    }
+    const lock = cache.tryLock(arena, io, path) catch return null;
+    defer lock.close(io);
+    return pollLocked(arena, io, path, ttl_s, who, env, ask);
+}
 
-    const fresh = if (ask(arena, io, who)) |out| accept(out) else |_| null;
-    cache.write(io, path, fresh orelse failed, now) catch {};
+fn pollLocked(
+    arena: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    ttl_s: u32,
+    who: []const u8,
+    env: *const Environ.Map,
+    poll: fn (std.mem.Allocator, Io, []const u8, *const Environ.Map) anyerror![]const u8,
+) ?[]const u8 {
+    const now = cache.nowSeconds(io);
+    if (cache.read(arena, io, path, ttl_s, now)) |v| return accept(v);
+    // Verify that we can publish at this path and leave a fallback for any
+    // failure during launch, polling, or publication of the result.
+    cache.write(io, path, failed, now) catch return null;
+    const fresh = accept(poll(arena, io, who, env) catch return null) orelse return null;
+    cache.write(io, path, fresh, cache.nowSeconds(io)) catch return null;
     return fresh;
 }
 
-/// `may badge` output reduced to what the line may show: one line of the
-/// form `stock <digit>...`, at most 64 printable ASCII bytes. A usage text
-/// (a may older than `badge`), `stock ?` and the cached failure marker all
-/// fail this, so they render nothing rather than a guess.
+/// Parse the full line that may's badge command emits.
 pub fn accept(raw: []const u8) ?[]const u8 {
-    const text = std.mem.trim(u8, raw, " \t\r\n");
+    const text = if (std.mem.endsWith(u8, raw, "\r\n")) raw[0 .. raw.len - 2] else if (std.mem.endsWith(u8, raw, "\n")) raw[0 .. raw.len - 1] else raw;
     const prefix = "stock ";
-    if (text.len <= prefix.len or text.len > 64) return null;
-    if (!std.mem.startsWith(u8, text, prefix)) return null;
-    if (!std.ascii.isDigit(text[prefix.len])) return null;
-    for (text) |c| if (c < 0x20 or c > 0x7e) return null;
-    return text;
+    if (text.len > 64 or !std.mem.startsWith(u8, text, prefix)) return null;
+    var rest = durationSuffix(text[prefix.len..]) orelse return null;
+    if (std.mem.startsWith(u8, rest, "+")) rest = rest[1..];
+    if (std.mem.startsWith(u8, rest, " short ")) rest = durationSuffix(rest[" short ".len..]) orelse return null;
+    return if (rest.len == 0) text else null;
+}
+
+fn durationSuffix(text: []const u8) ?[]const u8 {
+    var end: usize = 0;
+    while (end < text.len and std.ascii.isDigit(text[end])) : (end += 1) {}
+    if (end == 0 or text.len - end < 3) return null;
+    if (text[end] != '.' or !std.ascii.isDigit(text[end + 1]) or text[end + 2] != 'd') return null;
+    return text[end + 3 ..];
 }
 
 /// Whether the badge says the ready work runs out before the weekly reset.
@@ -63,38 +85,133 @@ pub fn short(text: []const u8) bool {
     return std.mem.indexOf(u8, text, " short ") != null;
 }
 
-/// `may badge --who <who>`'s stdout, or an error once the deadline has passed
-/// and the child has been killed. stderr is dropped.
-fn ask(arena: std.mem.Allocator, io: Io, who: []const u8) ![]const u8 {
-    var child = try spawn(io, .{
-        .argv = &.{ "may", "badge", "--who", who },
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    });
+/// Launch can block in the OS. Its worker owns its inputs and cleans up a
+/// late child even if the render has already stopped waiting.
+const Launch = struct {
+    const allocator = std.heap.page_allocator;
+
+    refs: std.atomic.Value(u32) = .init(2),
+    ready: Io.Event = .unset,
+    env: Environ.Map,
+    who: []const u8,
+    deadline: Io.Clock.Timestamp,
+    result: ?child_mod.Child = null,
+
+    fn release(self: *Launch, io: Io) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (self.result) |*child| {
+            child.terminate();
+            child.reap(io);
+        }
+        self.env.deinit();
+        allocator.free(self.who);
+        allocator.destroy(self);
+    }
+
+    fn start(self: *Launch, launch: fn (Io, std.process.SpawnOptions) std.process.SpawnError!child_mod.Child) void {
+        // The render's Io may be torn down before a late spawn returns.
+        var threaded: Io.Threaded = .init_single_threaded;
+        threaded.allocator = allocator;
+        defer threaded.deinit();
+        const io = threaded.io();
+        defer self.release(io);
+        defer self.ready.set(io);
+        if (expired(io, self.deadline)) return;
+        const posix_env: ?Environ.PosixBlock = if (@import("builtin").os.tag == .windows) null else self.env.createPosixBlock(allocator, .{}) catch return;
+        defer if (posix_env) |block| block.deinit(allocator);
+        if (posix_env) |block| {
+            threaded.environ.process_environ = .{ .block = block };
+            threaded.environ_initialized = false;
+        }
+        self.result = launch(io, .{
+            .argv = &.{ "may", "badge", "--who", self.who },
+            .environ_map = &self.env,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        }) catch null;
+    }
+
+    fn await(
+        io: Io,
+        who: []const u8,
+        env: *const Environ.Map,
+        deadline: Io.Clock.Timestamp,
+        launch: fn (Io, std.process.SpawnOptions) std.process.SpawnError!child_mod.Child,
+    ) !child_mod.Child {
+        const self = try allocator.create(Launch);
+        {
+            errdefer allocator.destroy(self);
+            var child_env = try env.clone(allocator);
+            errdefer child_env.deinit();
+            try child_env.put(@import("quota_report.zig").no_refresh_env, "1");
+            // may resolves gaze through PATH, which can still point at an older
+            // build. Its explicit clock also disables automatic refreshes.
+            if (child_env.get("GAZE_QUOTA_NOW") == null) {
+                var now_buf: [24]u8 = undefined;
+                try child_env.put("GAZE_QUOTA_NOW", try std.fmt.bufPrint(&now_buf, "{d}", .{cache.nowSeconds(io)}));
+            }
+            const owned_who = try allocator.dupe(u8, who);
+            errdefer allocator.free(owned_who);
+            self.* = .{ .env = child_env, .who = owned_who, .deadline = deadline };
+            const worker = try std.Thread.spawn(.{}, start, .{ self, launch });
+            worker.detach();
+        }
+        defer self.release(io);
+        try self.ready.waitTimeout(io, .{ .deadline = deadline });
+        if (expired(io, deadline)) return error.Timeout;
+        const child = self.result orelse return error.MayUnavailable;
+        self.result = null;
+        return child;
+    }
+};
+
+fn expired(io: Io, deadline: Io.Clock.Timestamp) bool {
+    return deadline.durationFromNow(io).raw.nanoseconds <= 0;
+}
+
+/// The deadline covers launch, stdout, and successful exit.
+fn ask(arena: std.mem.Allocator, io: Io, who: []const u8, env: *const Environ.Map) ![]const u8 {
+    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(spawn_timeout_ms) });
+    var child = try Launch.await(io, who, env, deadline, child_mod.spawn);
+    return exchange(arena, io, &child, deadline);
+}
+
+fn exchange(arena: std.mem.Allocator, io: Io, child: *child_mod.Child, deadline: Io.Clock.Timestamp) ![]const u8 {
     defer child.reap(io);
     const Result = union(enum) { reply: anyerror![]const u8, timeout: Io.Cancelable!void };
     var buffer: [2]Result = undefined;
     var select = Io.Select(Result).init(io, &buffer);
-    // Close the child's end first. The local handles and arena must stay
-    // valid until the exchange has stopped using them.
+    // Retain the tree handle while the worker reads and waits. End the tree
+    // before joining the worker so both operations can finish.
+    var tree = child.*;
     defer {
-        child.terminate();
+        tree.terminate();
         select.cancelDiscard();
     }
-    try select.concurrent(.reply, readStdout, .{ arena, io, child.stdout().? });
-    try select.concurrent(.timeout, waitTimeout, .{ io, @as(i64, spawn_timeout_ms) });
+    try select.concurrent(.timeout, Io.Timeout.sleep, .{ Io.Timeout{ .deadline = deadline }, io });
+    try select.concurrent(.reply, readReply, .{ arena, io, child });
     return switch (try select.await()) {
-        .reply => |result| try result,
+        .reply => |result| {
+            // Successful wait has already reaped the process on POSIX.
+            if (child.process.id == null) tree.process.id = null;
+            if (expired(io, deadline)) return error.Timeout;
+            return result;
+        },
         .timeout => |result| {
             try result;
-            return error.MayTimeout;
+            return error.Timeout;
         },
     };
 }
 
-fn waitTimeout(io: Io, ms: i64) Io.Cancelable!void {
-    try io.sleep(.fromMilliseconds(ms), .awake);
+fn readReply(arena: std.mem.Allocator, io: Io, child: *child_mod.Child) ![]const u8 {
+    const output = try readStdout(arena, io, child.stdout().?);
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    if (!try child.waitSuccessful(io)) return error.MayFailed;
+    if (!std.mem.endsWith(u8, output, "\n")) return error.IncompleteBadge;
+    return output;
 }
 
 /// The child's whole stdout, up to 4 KiB: the badge is one short line.
@@ -113,7 +230,110 @@ test "accept keeps a stock line and rejects everything else" {
     try std.testing.expect(accept("usage: may [--db <path>] ...\n  list") == null);
     try std.testing.expect(accept("stock 1.5d\x1b[2J") == null);
     try std.testing.expect(accept("stock 1.5d\nsecond line") == null);
+    try std.testing.expect(accept("stock 1.5d\n\n") == null);
+    try std.testing.expect(accept("stock 1  7d 99%") == null);
+    try std.testing.expect(accept("stock 1.5d short 2.3") == null);
+    try std.testing.expect(accept("stock 1.5d short 2.3d+") == null);
     try std.testing.expect(accept("stock 1.00000000000000000000000000000000000000000000000000000000000000d") == null);
+}
+
+fn unexpectedPoll(_: std.mem.Allocator, _: Io, _: []const u8, _: *const Environ.Map) anyerror![]const u8 {
+    @panic("may must not be launched");
+}
+
+test "badge skips polling when the cache entry cannot be published" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "entry", .default_dir);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = Environ.Map.init(a);
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/entry", .{tmp.sub_path});
+    const lock = try cache.tryLock(a, std.testing.io, path);
+    defer lock.close(std.testing.io);
+    try std.testing.expect(pollLocked(a, std.testing.io, path, 60, "claude", &env, unexpectedPoll) == null);
+}
+
+test "badge skips a busy key and rechecks freshness with the lock held" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env = Environ.Map.init(a);
+    const io = std.testing.io;
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const path = try cache.pathFor(a, dir, "may", "claude");
+    const lock = try cache.tryLock(a, io, path);
+    defer lock.close(io);
+    const now = cache.nowSeconds(io);
+    try std.testing.expect(badge(a, io, 60, dir, "claude", now, &env) == null);
+    try std.testing.expectError(error.WouldBlock, cache.tryLock(a, io, path));
+    try std.testing.expect(cache.read(a, io, path, 60, now) == null);
+    try cache.write(io, path, "stock 1.5d", now);
+    try std.testing.expectEqualStrings("stock 1.5d", pollLocked(a, io, path, 60, "claude", &env, unexpectedPoll).?);
+}
+
+const LaunchTest = struct {
+    var unblock: Io.Event = .unset;
+    var finished: Io.Event = .unset;
+    var no_refresh: bool = false;
+
+    fn spawn(io: Io, opts: std.process.SpawnOptions) std.process.SpawnError!child_mod.Child {
+        defer finished.set(io);
+        const env = opts.environ_map.?;
+        no_refresh = std.mem.eql(u8, env.get("GAZE_QUOTA_NO_REFRESH") orelse "", "1") and env.get("GAZE_QUOTA_NOW") != null;
+        unblock.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } }) catch {};
+        return error.FileNotFound;
+    }
+};
+
+test "the deadline expires during launch and the child environment disables refresh" {
+    const io = std.testing.io;
+    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(250) });
+    const env = Environ.Map.init(std.testing.allocator);
+    const result = Launch.await(io, "claude", &env, deadline, LaunchTest.spawn);
+    const overrun = deadline.durationFromNow(io).raw.nanoseconds;
+    LaunchTest.unblock.set(io);
+    try std.testing.expectError(error.Timeout, result);
+    try std.testing.expect(overrun > -std.time.ns_per_s);
+    try LaunchTest.finished.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    try std.testing.expect(LaunchTest.no_refresh);
+}
+
+fn launchStock(io: Io, opts: std.process.SpawnOptions) std.process.SpawnError!child_mod.Child {
+    var options = opts;
+    options.argv = if (@import("builtin").os.tag == .windows)
+        &.{ "cmd.exe", "/d", "/c", "echo stock 1.5d" }
+    else
+        &.{ "sh", "-c", "echo 'stock 1.5d'" };
+    return child_mod.spawn(io, options);
+}
+
+test "a real child launched by the worker can return a badge" {
+    const io = std.testing.io;
+    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
+    const env = Environ.Map.init(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var child = try Launch.await(io, "claude", &env, deadline, launchStock);
+    const result = try exchange(arena.allocator(), io, &child, deadline);
+    try std.testing.expectEqualStrings("stock 1.5d", accept(result).?);
+}
+
+test "stdout from a failed process never becomes a badge" {
+    const io = std.testing.io;
+    const windows = @import("builtin").os.tag == .windows;
+    const argv: []const []const u8 = if (windows)
+        &.{ "cmd.exe", "/d", "/c", "echo stock 1.5d& exit /b 256" }
+    else
+        &.{ "sh", "-c", "echo 'stock 1.5d'; exit 1" };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(2) });
+    var child = try child_mod.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
+    try std.testing.expectError(error.MayFailed, exchange(arena.allocator(), io, &child, deadline));
 }
 
 test "short spots the shortfall" {
@@ -131,11 +351,12 @@ test "badge serves a fresh cache without spawning, and a cached failure as nothi
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
     const now: i64 = 1_800_000_000;
+    const env = Environ.Map.init(a);
 
     try cache.write(io, try cache.pathFor(a, dir, "may", "claude"), "stock 0.5d short 2.3d", now);
-    try std.testing.expectEqualStrings("stock 0.5d short 2.3d", badge(a, io, 60, dir, "claude", now + 10).?);
+    try std.testing.expectEqualStrings("stock 0.5d short 2.3d", badge(a, io, 60, dir, "claude", now + 10, &env).?);
 
     // Keyed by tool: another tool's entry is not this one's.
     try cache.write(io, try cache.pathFor(a, dir, "may", "agy"), failed, now);
-    try std.testing.expect(badge(a, io, 60, dir, "agy", now + 10) == null);
+    try std.testing.expect(badge(a, io, 60, dir, "agy", now + 10, &env) == null);
 }

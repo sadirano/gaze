@@ -44,7 +44,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/dirty.zig` | the `git status` call, behind the cache |
 | `src/hoot.zig` | the `hoot count` call, behind the cache |
 | `src/may.zig` | the `may badge` call (stock vs the weekly reset), behind the cache |
-| `src/cache.zig` | `<unix seconds> <value>` one-line cache in the temp dir |
+| `src/cache.zig` | atomically replaced, newline-terminated cache entries in the temp dir |
 | `src/child.zig` | a collector's child process: no window, and on Windows in a job that ends with gaze |
 | `src/stdio.zig` | stdout and stderr as Windows needs them driven: mode-checked handles, and a quiet exit once the reader is gone |
 | `src/quota.zig` | appends each source's quota samples to its own durable log, deduped, under a lock on the state file |
@@ -170,8 +170,9 @@ pipe handles open until the read has stopped.
 ## gaze quota
 
 `gaze quota` is an explicit report over each source's own
-`quota-<source>.log`. When `GAZE_QUOTA_NOW` is unset and `--no-refresh` is not
-passed, it refreshes Agy via `agy_quota.zig` if `quota-agy.log` is missing or at
+`quota-<source>.log`. `--no-refresh` or `GAZE_QUOTA_NO_REFRESH=1` limits it to
+reading logs. With automatic refresh enabled and `GAZE_QUOTA_NOW` unset, it
+refreshes Agy via `agy_quota.zig` if `quota-agy.log` is missing or at
 least 15 minutes old (`--refresh` forces it). A refresh that records nothing
 leaves the last good sample in place, and the empty `quota-agy.attempt` stamp
 holds the next try off for the same 15 minutes: a missing or hung Agy costs one

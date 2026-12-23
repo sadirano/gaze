@@ -134,8 +134,10 @@ Left to right, each one absent when its data is missing or zero:
   levels: `may badge --who <tool>`, the days of ready work in the author's
   `may` work list against the weekly reset. `+` means some work is unestimated;
   ` short 2.3d` (bold red) means the work runs out before the week does. Polled
-  every 60s behind the cache (1.5s deadline); hidden when may is missing, has
-  no `badge`, or answers `stock ?`.
+  every 60s behind the cache, with a 1.5s deadline from launch through exit.
+  The badge's quota report reads existing logs through
+  `GAZE_QUOTA_NO_REFRESH=1`, the environment equivalent of `--no-refresh`.
+  The segment is hidden when the poll fails or answers `stock ?`.
 - **`5h% / 7d%`** - the allowance windows the payload carries, as percentage
   used, with time until reset, red past 80%. Claude Code sends those two;
   Antigravity sends its own buckets and they render the same way. All of them

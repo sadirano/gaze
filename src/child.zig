@@ -44,6 +44,20 @@ pub const Child = struct {
     pub fn reap(self: *Child, io: Io) void {
         self.process.kill(io);
     }
+
+    pub fn waitSuccessful(self: *Child, io: Io) !bool {
+        if (builtin.os.tag == .windows) {
+            const handle = self.process.id.?;
+            if (kernel32.WaitForSingleObject(handle, std.math.maxInt(windows.DWORD)) != 0) return error.Unexpected;
+            // Zig's Child.Term stores only the low byte of Windows exit codes.
+            var code: windows.DWORD = undefined;
+            if (!kernel32.GetExitCodeProcess(handle, &code).toBool()) return error.Unexpected;
+            _ = try self.process.wait(io);
+            return code == 0;
+        }
+        const term = try self.process.wait(io);
+        return term == .exited and term.exited == 0;
+    }
 };
 
 /// Launch a collector without a console window and give it tree cleanup.
@@ -71,6 +85,8 @@ pub fn spawn(io: Io, options: process.SpawnOptions) process.SpawnError!Child {
 
 const kernel32 = struct {
     extern "kernel32" fn ResumeThread(thread: windows.HANDLE) callconv(.winapi) windows.DWORD;
+    extern "kernel32" fn WaitForSingleObject(handle: windows.HANDLE, milliseconds: windows.DWORD) callconv(.winapi) windows.DWORD;
+    extern "kernel32" fn GetExitCodeProcess(handle: windows.HANDLE, code: *windows.DWORD) callconv(.winapi) windows.BOOL;
 };
 
 const JOBOBJECT_BASIC_LIMIT_INFORMATION = extern struct {

@@ -578,7 +578,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const offset = localOffset();
     const base = try quota.stateDir(a, env);
     const force_refresh = contains(args, "--refresh");
-    const no_refresh = contains(args, "--no-refresh");
+    const no_refresh = refreshDisabled(args, env);
     if (!no_refresh and sources.allows("agy") and (force_refresh or now_override == null)) {
         const agy_path = try std.fs.path.join(a, &.{ base, "quota-agy.log" });
         const last_ts = quota.lastLogTime(io, agy_path);
@@ -653,6 +653,20 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     const no_color = env.get("NO_COLOR") != null;
     const color = !no_color and !contains(args, "--no-color") and (stdio.stdout().isTty(io) catch false);
     try outputTable(a, io, now, hours, list, color);
+}
+
+pub const no_refresh_env = "GAZE_QUOTA_NO_REFRESH";
+
+fn refreshDisabled(args: []const []const u8, env: *const std.process.Environ.Map) bool {
+    return contains(args, "--no-refresh") or std.mem.eql(u8, env.get(no_refresh_env) orelse "", "1");
+}
+
+test "the quota no-refresh environment setting overrides explicit refresh" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expect(!refreshDisabled(&.{"--refresh"}, &env));
+    try env.put(no_refresh_env, "1");
+    try std.testing.expect(refreshDisabled(&.{"--refresh"}, &env));
 }
 /// Auto leaves out a bucket that never sampled: a tool this person does not
 /// use. An explicit list keeps it, so a configured source that broke shows.
