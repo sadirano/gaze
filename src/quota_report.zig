@@ -58,7 +58,10 @@ pub const specs = [_]Spec{
     .{ .tool = "agy", .short = 2, .weekly = 3, .id = "agy/gemini", .name = "Agy gemini", .fallback = 0.17 },
 };
 const Point = quota.Reading;
-pub const Row = struct { ts: i64, fields: [names.len]?Point = @splat(null) };
+/// `present` marks the fields the line itself carried. Reconciliation may
+/// fill `fields` with a reading carried from an earlier row; the report's 5h
+/// stands only on a reading its own row stated.
+pub const Row = struct { ts: i64, fields: [names.len]?Point = @splat(null), present: [names.len]bool = @splat(false) };
 pub const Rows = []const Row;
 const WindowKey = struct { short: i64, weekly: i64 };
 const Window = struct { first_short: i64, max_short: i64, first_week: i64, last_week: i64 };
@@ -156,7 +159,10 @@ pub fn parseLine(line: []const u8) ?Row {
             break :r std.fmt.parseInt(i64, reset_raw, 10) catch continue;
         } else if (reset_optional) quota.absent else continue;
         for (names, 0..) |name, i| {
-            if (std.mem.eql(u8, field[0..eq], name)) row.fields[i] = .{ .pct = pct, .reset = reset };
+            if (std.mem.eql(u8, field[0..eq], name)) {
+                row.fields[i] = .{ .pct = pct, .reset = reset };
+                row.present[i] = true;
+            }
         }
     }
     return row;
@@ -262,7 +268,7 @@ fn schedule(a: Allocator, rows: Rows, spec: Spec, row: Row, now: i64, hours: f64
     in.hours = hours;
     in.plan = plan;
     const wl = row.fields[spec.weekly].?;
-    const short: ?pace_mod.Level = if (usableReading(spec, row.fields[spec.short])) |sl| .{ .used = sl.pct, .reset = sl.reset } else null;
+    const short: ?pace_mod.Level = if (shortReading(spec, row)) |sl| .{ .used = sl.pct, .reset = sl.reset } else null;
     const r = pace_mod.weekly(in, offset, .{ .used = wl.pct, .reset = wl.reset }, short, now) orelse return null;
     return .{
         .weekly_glyph = r.glyph.text(),
@@ -283,6 +289,13 @@ fn usableReading(spec: Spec, field: ?Point) ?Point {
     return p;
 }
 
+/// The row's own 5h reading: one reconciliation carried in from an earlier
+/// row is never shown as this sample's.
+fn shortReading(spec: Spec, row: Row) ?Point {
+    if (!row.present[spec.short]) return null;
+    return usableReading(spec, row.fields[spec.short]);
+}
+
 fn measure(a: Allocator, rows: Rows, spec: Spec, now: i64, hours: f64, tight: f64, offset: i64) !Bucket {
     return measureWithPlan(a, rows, spec, now, hours, tight, offset, null);
 }
@@ -300,7 +313,7 @@ fn measureWithPlan(a: Allocator, rows: Rows, spec: Spec, now: i64, hours: f64, t
         break;
     }
     const row = latest orelse return .{ .unsampled = .{ .id = spec.id, .name = spec.name, .plan_config = configured } };
-    const short = usableReading(spec, row.fields[spec.short]);
+    const short = shortReading(spec, row);
     const w = row.fields[spec.weekly].?;
     // A missing 5h reading counts like a window reset since the sample: no
     // current-window capacity is claimed for it.
@@ -531,9 +544,11 @@ fn outputTable(a: Allocator, io: Io, now: i64, hours: f64, buckets: []const Buck
 fn sampledText(a: Allocator, color: bool, now: i64, offset: i64, s: Sampled) ![]const u8 {
     const age = @divFloor(s.sample_age_s, 60);
     const h5_used: i64 = if (s.five_hour) |f| f.used else 0;
+    // No reading draws no level: a dim empty bar and `-`, like `5h=-`.
+    const h5_bar = if (s.five_hour != null) try colorize(a, color, if (h5_used >= 90) "31" else if (h5_used >= 60) "33" else "32", try bar(a, h5_used)) else try colorize(a, color, "2", try bar(a, 0));
+    const h5_pct = if (s.five_hour != null) try std.fmt.allocPrint(a, "{d: >3}%", .{@as(u64, @intCast(@max(0, h5_used)))}) else "   -";
     const when = if (s.five_hour) |f| if (f.stale) "window reset since sample" else try std.fmt.allocPrint(a, "resets {s} (in {s})", .{ try fmtAt(a, f.resets_at.?, offset), try fmtLeft(a, f.resets_at.? - now) }) else "no reading in the latest sample";
     const w_when: []const u8 = if (s.weekly.resets_at) |r| try std.fmt.allocPrint(a, "resets {s} (in {s})", .{ try fmtAt(a, r, offset), try fmtLeft(a, r - now) }) else "idle, no reset known";
-    const s_color: []const u8 = if (h5_used >= 90) "31" else if (h5_used >= 60) "33" else "32";
     const src = if (std.mem.eql(u8, s.ratio.source, "learned")) try std.fmt.allocPrint(a, "learned from {d} windows", .{s.ratio.windows}) else "default, too little history";
     const remaining = if (s.plan) |p| if (std.mem.eql(u8, p.phase, "plan"))
         try std.fmt.allocPrint(a, "{d}", .{@max(0, p.target - @as(f64, @floatFromInt(s.weekly.used)))})
@@ -545,7 +560,7 @@ fn sampledText(a: Allocator, color: bool, now: i64, offset: i64, s: Sampled) ![]
     // Z AI's header carries the vendor's pricing window; everyone else's is
     // untouched.
     const peak_suffix: []const u8 = if (s.peak) |p| try std.fmt.allocPrint(a, " {s}", .{try colorize(a, color, if (p) "33" else "2", if (p) "(peak)" else "(off-peak)")}) else "";
-    const head = try std.fmt.allocPrint(a, "\n{s}  {s}{s}\n  5h      {s} {d: >3}%  {s}\n  weekly  {s} {d: >3}%  {s}\n", .{ try colorize(a, color, "1", s.name), try colorize(a, color, "2", try std.fmt.allocPrint(a, "sampled {d} min ago", .{age})), peak_suffix, try colorize(a, color, s_color, try bar(a, h5_used)), @as(u64, @intCast(@max(0, h5_used))), when, try colorize(a, color, "36", try bar(a, s.weekly.used)), @as(u64, @intCast(@max(0, s.weekly.used))), w_when });
+    const head = try std.fmt.allocPrint(a, "\n{s}  {s}{s}\n  5h      {s} {s}  {s}\n  weekly  {s} {d: >3}%  {s}\n", .{ try colorize(a, color, "1", s.name), try colorize(a, color, "2", try std.fmt.allocPrint(a, "sampled {d} min ago", .{age})), peak_suffix, h5_bar, h5_pct, when, try colorize(a, color, "36", try bar(a, s.weekly.used)), @as(u64, @intCast(@max(0, s.weekly.used))), w_when });
     const plan_line: []const u8 = if (s.plan_config) |plan| if (s.plan) |p| if (std.mem.eql(u8, p.phase, "plan"))
         try std.fmt.allocPrint(a, "  plan    {d}% by {s} ({d}d)\n", .{ plan.target, try fmtAt(a, p.deadline, offset), plan.days })
     else
@@ -903,7 +918,7 @@ test "a newest row without a 5h reading still reports its weekly" {
     try std.testing.expect(b.five_hour == null);
     try std.testing.expectEqual(@as(f64, 0), b.blocks.current);
     const text = try sampledText(a, false, 1200, 0, b);
-    try std.testing.expect(std.mem.indexOf(u8, text, "  5h      ....................   0%  no reading in the latest sample\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "  5h      ....................    -  no reading in the latest sample\n") != null);
     try std.testing.expect(std.mem.startsWith(u8, try briefSampled(a, b), "claude/claude 5h=- wk=20% "));
     try std.testing.expect(std.mem.indexOf(u8, try sampledJson(a, b), "\"five_hour\":null") != null);
 
@@ -912,6 +927,33 @@ test "a newest row without a 5h reading still reports its weekly" {
     const ob = (try measure(a, only, specs[0], 1200, 24, 60, 0)).sampled;
     try std.testing.expectEqual(@as(i64, 20), ob.weekly.used);
     try std.testing.expect(ob.five_hour == null);
+}
+
+test "readLogTail never shows a 5h reading reconciliation carried forward" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    // The 5h window is still running at 1200, so reconciliation carries 60%
+    // into the newest row; that row never stated it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "quota-claude.log", .data = "1000\t5h=60@2000\t7d=10@9000\n1200\t7d=20@9000\n" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    const rows = try readLogTail(a, io, dir, "claude", 4096);
+    const b = (try measure(a, rows, specs[0], 1200, 24, 60, 0)).sampled;
+    try std.testing.expectEqual(@as(i64, 20), b.weekly.used);
+    try std.testing.expect(b.five_hour == null);
+    try std.testing.expectEqual(@as(f64, 0), b.blocks.current);
+    try std.testing.expect(std.mem.startsWith(u8, try briefSampled(a, b), "claude/claude 5h=- wk=20% "));
+    try std.testing.expect(std.mem.indexOf(u8, try sampledText(a, false, 1200, 0, b), "   -  no reading in the latest sample\n") != null);
+
+    // A row that does state its 5h is still reported, carried weekly and all.
+    try tmp.dir.writeFile(io, .{ .sub_path = "quota-claude.log", .data = "1000\t5h=60@2000\t7d=10@9000\n1200\t5h=70@2000\n" });
+    const stated = (try measure(a, try readLogTail(a, io, dir, "claude", 4096), specs[0], 1200, 24, 60, 0)).sampled;
+    try std.testing.expectEqual(@as(i64, 70), stated.five_hour.?.used);
+    try std.testing.expectEqual(@as(i64, 10), stated.weekly.used);
 }
 
 test "zaiSpec weaves the plan level into id, name and the ratio default" {

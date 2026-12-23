@@ -51,17 +51,16 @@ fn checkWith(
     const path = cache.pathFor(arena, tmp_dir, "dirty", git_dir) catch return .unknown;
     const now = cache.nowSeconds(io);
 
-    if (cache.read(arena, io, path, ttl_s, now)) |v| {
-        if (std.mem.eql(u8, v, "1")) return .dirty;
-        if (std.mem.eql(u8, v, "0")) return .clean;
-        if (std.mem.eql(u8, v, "?")) return .unknown;
-    }
-
-    // Claim the interval before running git: `unknown` is what a failed or
-    // hung run leaves behind, and if even that cannot be written, git is not
-    // run at all. The cost is a blank flag for up to one interval after git
-    // recovers.
-    cache.write(io, path, "?", now) catch return .unknown;
+    // `unknown` is what a failed or hung run leaves behind, and a cache that
+    // cannot be written and read back, or a run another redraw already holds,
+    // runs no git at all. The cost is a blank flag for up to one interval
+    // after git recovers.
+    const lock = switch (cache.claim(arena, io, path, ttl_s, now, "?")) {
+        .cached => |v| return decode(v),
+        .skip => return .unknown,
+        .held => |f| f,
+    };
+    defer lock.close(io);
     const fresh = runner.run();
     const text: []const u8 = switch (fresh) {
         .dirty => "1",
@@ -70,6 +69,12 @@ fn checkWith(
     };
     cache.write(io, path, text, now) catch {};
     return fresh;
+}
+
+fn decode(v: []const u8) State {
+    if (std.mem.eql(u8, v, "1")) return .dirty;
+    if (std.mem.eql(u8, v, "0")) return .clean;
+    return .unknown;
 }
 
 /// Longest `git status` may take before the render gives up on it. A huge or
@@ -141,4 +146,58 @@ test "a failed git run is cached for the interval" {
     try std.testing.expectEqual(State.dirty, checkWith(a, io, "other/.git", 3600, root, CountingRunner{ .calls = &other, .result = .clean }));
     try std.testing.expectEqual(State.clean, checkWith(a, io, "other/.git", 0, root, CountingRunner{ .calls = &other, .result = .clean }));
     try std.testing.expectEqual(@as(usize, 2), other);
+}
+
+test "a git run another redraw holds is neither repeated nor overwritten" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try cache.pathFor(a, root, "dirty", "repo/.git");
+    const lock_path = try std.fmt.allocPrint(a, "{s}.lock", .{path});
+    // Both redraws missed the cache; the first holds the claim and its run is
+    // still going. The second must not start git, nor touch what the first
+    // will write.
+    const held = try Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
+    var calls: usize = 0;
+    try std.testing.expectEqual(State.unknown, checkWith(a, io, "repo/.git", 3600, root, CountingRunner{ .calls = &calls, .result = .dirty }));
+    try std.testing.expectEqual(@as(usize, 0), calls);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(io, path, .{}));
+    // The holder's answer lands, and the next redraw reuses it.
+    try cache.write(io, path, "0", cache.nowSeconds(io));
+    held.close(io);
+    try std.testing.expectEqual(State.clean, checkWith(a, io, "repo/.git", 3600, root, CountingRunner{ .calls = &calls, .result = .dirty }));
+    try std.testing.expectEqual(@as(usize, 0), calls);
+}
+
+const BreakingRunner = struct {
+    calls: *usize,
+    path: []const u8,
+    io: Io,
+    fn run(self: BreakingRunner) State {
+        self.calls.* += 1;
+        // The cache goes unwritable mid-run: the final write fails.
+        Io.Dir.cwd().deleteFile(self.io, self.path) catch {};
+        Io.Dir.cwd().createDir(self.io, self.path, .default_dir) catch {};
+        return .dirty;
+    }
+};
+
+test "a failed final write still runs git once" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try cache.pathFor(a, root, "dirty", "repo/.git");
+    var calls: usize = 0;
+    for (0..50) |_| _ = checkWith(a, io, "repo/.git", 3600, root, BreakingRunner{ .calls = &calls, .path = path, .io = io });
+    try std.testing.expectEqual(@as(usize, 1), calls);
 }

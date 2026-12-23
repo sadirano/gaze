@@ -80,6 +80,49 @@ pub fn tryLock(arena: std.mem.Allocator, io: Io, path: []const u8) !Io.File {
     });
 }
 
+/// The outcome of `claim`: a fresh value to use, the right to poll (the held
+/// lock, closed by the caller after writing its answer), or neither.
+pub const Claim = union(enum) {
+    cached: []const u8,
+    held: Io.File,
+    skip,
+};
+
+/// One poll per interval across every process rendering at once. The poll
+/// runs only under an exclusive, non-blocking lock on `<path>.lock`, after a
+/// second read under that lock (a poll that just finished is reused) and
+/// after `marker` is written and read back: a cache that cannot be both
+/// written and read never polls, and a failed or hung poll leaves `marker`
+/// behind for the interval. Serialized polls cannot overwrite each other.
+pub fn claim(arena: std.mem.Allocator, io: Io, path: []const u8, ttl_s: u32, now: i64, marker: []const u8) Claim {
+    return claimWith(arena, io, path, ttl_s, now, marker, read);
+}
+
+/// `claim` with the read injected, so tests can fail it.
+pub fn claimWith(arena: std.mem.Allocator, io: Io, path: []const u8, ttl_s: u32, now: i64, marker: []const u8, comptime reader: anytype) Claim {
+    if (reader(arena, io, path, ttl_s, now)) |v| return .{ .cached = v };
+    const lock_path = std.fmt.allocPrint(arena, "{s}.lock", .{path}) catch return .skip;
+    const lock = Io.Dir.cwd().createFile(io, lock_path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch return .skip;
+    if (reader(arena, io, path, ttl_s, now)) |v| {
+        lock.close(io);
+        return .{ .cached = v };
+    }
+    write(io, path, marker, now) catch {
+        lock.close(io);
+        return .skip;
+    };
+    const back = reader(arena, io, path, ttl_s, now) orelse "";
+    if (!std.mem.eql(u8, back, marker)) {
+        lock.close(io);
+        return .skip;
+    }
+    return .{ .held = lock };
+}
+
 pub fn nowSeconds(io: Io) i64 {
     const ts = Io.Timestamp.now(io, .real);
     return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_s));
@@ -122,4 +165,34 @@ test "cache rejects a clipped badge and replaces a longer entry in full" {
     var buf: [128]u8 = undefined;
     const contents = try Io.Dir.cwd().readFile(std.testing.io, dir, &buf);
     try std.testing.expectEqualStrings("1000001 stock 2.0d\n", contents);
+}
+
+fn neverReads(_: std.mem.Allocator, _: Io, _: []const u8, _: u32, _: i64) ?[]const u8 {
+    return null;
+}
+
+test "claim: a held lock, a cache that reads back nothing, and a fresh value all skip the poll" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try pathFor(a, root, "t", "k");
+
+    // A cache whose writes land but whose reads fail never polls.
+    try std.testing.expect(claimWith(a, io, path, 60, 1000, "?", neverReads) == .skip);
+
+    // Another process holding the lock wins the poll.
+    const held = switch (claim(a, io, path, 60, 2000, "?")) {
+        .held => |f| f,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(claim(a, io, path, 60, 3000, "?") == .skip);
+    try write(io, path, "7", 3000);
+    held.close(io);
+    // The answer it left is reused, not polled again.
+    try std.testing.expectEqualStrings("7", claim(a, io, path, 60, 3000, "?").cached);
 }

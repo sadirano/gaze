@@ -51,13 +51,15 @@ fn countWith(
     const path = cache.pathFor(arena, tmp_dir, "hoot", "inbox") catch return null;
     const now = cache.nowSeconds(io);
 
-    if (cache.read(arena, io, path, ttl_s, now)) |v| {
-        return std.fmt.parseInt(i64, v, 10) catch null;
-    }
-
-    // Claim the interval before spawning, so a failed or hung poll is cached
-    // and an unwritable cache spawns nothing.
-    cache.write(io, path, failed, now) catch return null;
+    // A failed or hung poll leaves `failed` for the interval; a cache that
+    // cannot be written and read back, or a poll another redraw holds, spawns
+    // nothing.
+    const lock = switch (cache.claim(arena, io, path, ttl_s, now, failed)) {
+        .cached => |v| return std.fmt.parseInt(i64, v, 10) catch null,
+        .skip => return null,
+        .held => |f| f,
+    };
+    defer lock.close(io);
     const fresh = poller.run();
     var buf: [32]u8 = undefined;
     const text = if (fresh) |n| std.fmt.bufPrint(&buf, "{d}", .{n}) catch return fresh else failed;
@@ -178,4 +180,46 @@ test "an unwritable cache dir never spawns hoot, and a failed poll is cached" {
         try std.testing.expectEqual(@as(?i64, null), countWith(a, io, 3600, root, CountingPoller{ .calls = &calls, .result = null }));
     }
     try std.testing.expectEqual(@as(usize, 1), calls);
+}
+
+test "a hoot poll another redraw holds is neither repeated nor overwritten" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try cache.pathFor(a, root, "hoot", "inbox");
+    const lock_path = try std.fmt.allocPrint(a, "{s}.lock", .{path});
+    const held = try Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
+    var calls: usize = 0;
+    // A late failed poll must not land over the holder's success.
+    try std.testing.expectEqual(@as(?i64, null), countWith(a, io, 3600, root, CountingPoller{ .calls = &calls, .result = null }));
+    try std.testing.expectEqual(@as(usize, 0), calls);
+    try cache.write(io, path, "4", cache.nowSeconds(io));
+    held.close(io);
+    try std.testing.expectEqual(@as(?i64, 4), countWith(a, io, 3600, root, CountingPoller{ .calls = &calls, .result = null }));
+    try std.testing.expectEqual(@as(usize, 0), calls);
+}
+
+test "a hoot success replaces the claim, and TTL 0 polls every time" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var calls: usize = 0;
+    try std.testing.expectEqual(@as(?i64, 5), countWith(a, io, 3600, root, CountingPoller{ .calls = &calls, .result = 5 }));
+    try std.testing.expectEqual(@as(?i64, 5), countWith(a, io, 3600, root, CountingPoller{ .calls = &calls, .result = 9 }));
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    try std.testing.expectEqual(@as(?i64, 9), countWith(a, io, 0, root, CountingPoller{ .calls = &calls, .result = 9 }));
+    try std.testing.expectEqual(@as(?i64, 9), countWith(a, io, 0, root, CountingPoller{ .calls = &calls, .result = 9 }));
+    try std.testing.expectEqual(@as(usize, 3), calls);
+    // TTL 0 leaves the shared cache alone.
+    try std.testing.expectEqual(@as(?i64, 5), countWith(a, io, 3600, root, CountingPoller{ .calls = &calls, .result = 1 }));
 }
