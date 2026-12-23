@@ -1036,10 +1036,12 @@ fn sessionLabel(env: *std.process.Environ.Map, cwd: []const u8) []const u8 {
     return if (base.len > 0) base else "claude";
 }
 
-/// Where the dirty cache lives. Falls back to the current directory rather than
-/// failing, since a missing cache only costs a git call.
+/// Where the dirty cache lives. Never the current directory: that is usually the
+/// project root, and gaze's own cache files would make it show dirty. With no
+/// temp variable it falls back to `/tmp`; if that fails, a missing cache only
+/// costs a git call.
 pub fn tmpDir(env: *const std.process.Environ.Map) []const u8 {
-    return quota_mod.envSet(env, "TEMP") orelse quota_mod.envSet(env, "TMPDIR") orelse ".";
+    return quota_mod.envSet(env, "TEMP") orelse quota_mod.envSet(env, "TMPDIR") orelse "/tmp";
 }
 
 fn codexHome(env: *std.process.Environ.Map) ?[]const u8 {
@@ -1237,6 +1239,14 @@ test "tmpDir treats an empty TEMP as unset" {
     try env.put("TEMP", "");
     try env.put("TMPDIR", "fallback-temp");
     try std.testing.expectEqualStrings("fallback-temp", tmpDir(&env));
+}
+
+test "tmpDir never falls back to the working directory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(arena.allocator());
+    try env.put("TEMP", "");
+    try std.testing.expectEqualStrings("/tmp", tmpDir(&env));
 }
 
 test "codexHome uses HOME when USERPROFILE is empty" {
