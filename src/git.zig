@@ -101,6 +101,8 @@ fn parseHead(content: []const u8) ?[]const u8 {
     }
 
     const ref = std.mem.trim(u8, trimmed[ref_prefix.len..], " \t\r\n");
+    // Reftable stores the real HEAD outside this placeholder file.
+    if (std.mem.eql(u8, ref, "refs/heads/.invalid")) return null;
     const heads = "refs/heads/";
     if (std.mem.startsWith(u8, ref, heads)) {
         const name = ref[heads.len..];
@@ -117,6 +119,10 @@ fn parseHead(content: []const u8) ?[]const u8 {
 
 test "parseHead reads a normal ref" {
     try std.testing.expectEqualStrings("main", parseHead("ref: refs/heads/main\n").?);
+}
+
+test "parseHead omits the reftable placeholder" {
+    try std.testing.expect(parseHead("ref: refs/heads/.invalid\r\n") == null);
 }
 
 test "parseHead reports detached for a raw commit id" {

@@ -140,19 +140,23 @@ fn syncSource(a: Allocator, io: Io, db: *sqlite.Db, dir: []const u8, source: []c
     defer checkpoint.finalize();
     try checkpoint.bindText(1, source);
     if (try checkpoint.step() == .row) {
-        const old_offset: u64 = @intCast(checkpoint.columnI64(0));
-        if (end < old_offset) {
+        const stored_offset = checkpoint.columnI64(0);
+        const head = checkpoint.columnBlob(1) orelse "";
+        const tail = checkpoint.columnBlob(2) orelse "";
+        var edge: [64]u8 = undefined;
+        if (stored_offset < 0 or stored_offset > end or
+            head.len > edge.len or tail.len > edge.len or
+            head.len > stored_offset or tail.len > stored_offset)
+        {
             rebuild = true;
         } else {
-            const head = checkpoint.columnBlob(1) orelse "";
-            const tail = checkpoint.columnBlob(2) orelse "";
-            var edge: [64]u8 = undefined;
+            const old_offset: u64 = @intCast(stored_offset);
             if (!std.mem.eql(u8, head, try readEdge(io, file, 0, head.len, &edge))) rebuild = true;
             if (!rebuild and !std.mem.eql(u8, tail, try readEdge(io, file, old_offset - tail.len, tail.len, &edge))) rebuild = true;
-        }
-        if (!rebuild) {
-            offset = old_offset;
-            previous = try contextFields(a, checkpoint.columnText(3) orelse "");
+            if (!rebuild) {
+                offset = old_offset;
+                previous = try contextFields(a, checkpoint.columnText(3) orelse "");
+            }
         }
     }
     try checkpoint.reset();
@@ -438,6 +442,40 @@ fn expectReplay(a: Allocator, io: Io, dir: []const u8, complete: []const u8) !vo
         i += 1;
     }
     try std.testing.expectEqual(expected.len, i);
+}
+
+test "sync rebuilds a damaged ingest checkpoint from the log" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try testDir(&tmp, io, &path_buf);
+    const log = "100 5h=1@300\n";
+    try testWrite(&tmp, io, log);
+    _ = try sync(a, io, dir, 1000, 100, false);
+
+    for ([_][]const u8{
+        "UPDATE ingest SET offset=-1",
+        "UPDATE ingest SET offset=0, head=X''",
+        "UPDATE ingest SET tail=zeroblob(65)",
+        "UPDATE ingest SET head=zeroblob(65)",
+    }) |damage| {
+        {
+            var writer: sqlite.Db = .{};
+            try writer.open(try path(a, dir, "quota.db"), 1000);
+            defer writer.close();
+            try writer.exec(damage);
+            try writer.exec("UPDATE records SET ts=999");
+        }
+        _ = try sync(a, io, dir, 1000, 100, false);
+        try expectReplay(a, io, dir, log);
+        var reader = try openReader(a, dir, 1000);
+        defer reader.close();
+        try std.testing.expectEqual(@as(i64, log.len), try scalar(&reader, "SELECT offset FROM ingest"));
+    }
 }
 
 test "replay equivalence across twenty seeded split sequences" {

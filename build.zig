@@ -51,11 +51,12 @@ pub fn build(b: *std.Build) void {
     const db_exe = b.addExecutable(.{ .name = "gaze-db", .root_module = db_mod });
     b.installArtifact(db_exe);
     const db_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/db.zig"),
+        .root_source_file = b.path("src/db_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+    db_test_mod.addOptions("build_options", options);
     db_test_mod.addImport("sqlite_c", translated.createModule());
     db_test_mod.addIncludePath(sqlite.path("."));
     db_test_mod.addCSourceFile(.{

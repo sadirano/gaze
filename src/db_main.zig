@@ -18,9 +18,20 @@ fn fail(io: Io, code: u8, reason: []const u8) noreturn {
 }
 
 /// A reader that closed early (`| head`) got what it wanted.
-fn outputFailed(io: Io, a: std.mem.Allocator, err: anyerror) noreturn {
+fn outputFailed(io: Io, comptime operation: []const u8, err: anyerror) noreturn {
     if (err == error.BrokenPipe) std.process.exit(0);
-    fail(io, 4, std.fmt.allocPrint(a, "query failed: {s}", .{@errorName(err)}) catch "query failed");
+    var buf: [256]u8 = undefined;
+    fail(io, 4, failureMessage(&buf, operation, err));
+}
+
+fn failureMessage(buf: []u8, comptime operation: []const u8, err: anyerror) []const u8 {
+    return std.fmt.bufPrint(buf, operation ++ " failed: {s}", .{@errorName(err)}) catch operation ++ " failed";
+}
+
+test "query failures identify the operation" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("query failed: OutOfMemory", failureMessage(&buf, "query", error.OutOfMemory));
+    _ = db;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -68,7 +79,7 @@ pub fn main(init: std.process.Init) !void {
         break :blk &.{};
     };
     if (is_sync) {
-        for (stats) |stat| stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "{s} +{d} skipped={d} offset={d}\n", .{ stat.source, stat.added, stat.skipped, stat.offset })) catch |err| outputFailed(io, a, err);
+        for (stats) |stat| stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "{s} +{d} skipped={d} offset={d}\n", .{ stat.source, stat.added, stat.skipped, stat.offset })) catch |err| outputFailed(io, "query", err);
         return;
     }
     if (is_rebuild) return;
@@ -83,9 +94,9 @@ pub fn main(init: std.process.Init) !void {
         stdio.stderr().writeStreamingAll(io, try std.fmt.allocPrint(a, "stale: sync failed ({s}); data as of {s}\n", .{ @errorName(err), as_of })) catch {};
     }
     if (is_rows) {
-        db.rows(a, io, &reader, args[2], since, until) catch |err| outputFailed(io, a, err);
+        db.rows(a, io, &reader, args[2], since, until) catch |err| outputFailed(io, "query", err);
     } else {
-        db.query(a, io, &reader, args[2]) catch |err| outputFailed(io, a, err);
+        db.query(a, io, &reader, args[2]) catch |err| outputFailed(io, "query", err);
     }
 }
 

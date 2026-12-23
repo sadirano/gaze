@@ -234,23 +234,30 @@ fn statusLine(init: std.process.Init, out_fw: *Io.File.Writer) !void {
         try out.writeAll("gaze " ++ build_options.version ++ "\n");
         return;
     }
-    const cfg = parseArgs(arena, args[1..], init.environ_map) catch {
-        try out.writeAll(usage);
-        return;
-    };
+    const terminal = Io.File.stdin().isTty(io) catch false;
+    var flag_error: ?anyerror = null;
+    const cfg = try parseArgs(arena, args[1..], init.environ_map, &flag_error);
+    if (flag_error) |err| {
+        const stderr = stdio.stderr();
+        const message = std.fmt.allocPrint(arena, "gaze: invalid flag ({s})\n", .{@errorName(err)}) catch "gaze: invalid flag\n";
+        stderr.writeStreamingAll(io, message) catch {};
+        if (terminal) {
+            stderr.writeStreamingAll(io, usage) catch {};
+            std.process.exit(2);
+        }
+    }
     if (cfg == null) {
         try out.writeAll(usage);
         return;
     }
     // Someone trying gaze by hand, not a status line host: explain instead of
     // blocking on a payload that will never come.
-    if (Io.File.stdin().isTty(io) catch false) {
+    if (terminal) {
         try out.writeAll(usage);
         return;
     }
 
-    // Read stdin whole. 256KB is far above any real payload; a larger one is
-    // truncated rather than refused, since a clipped status line still beats none.
+    // Read at most 256 KiB. If the prefix is not valid JSON, render "> ?".
     const raw = readAllStdin(arena, io) catch "";
     dumpPayload(io, init.environ_map, raw);
     if (raw.len == 0) {
@@ -269,11 +276,13 @@ fn statusLine(init: std.process.Init, out_fw: *Io.File.Writer) !void {
     try out.writeAll("\n");
 }
 
-/// Returns null when help was asked for, an error on a malformed flag.
+/// Returns null for help. With a diagnostic slot, skip malformed flags and
+/// remember the first error while continuing to apply valid flags.
 fn parseArgs(
     arena: std.mem.Allocator,
     args: []const [:0]const u8,
     env: *std.process.Environ.Map,
+    flag_error: ?*?anyerror,
 ) !?Config {
     var cfg: Config = .{};
 
@@ -335,41 +344,48 @@ fn parseArgs(
             cfg.pace = false;
             continue;
         }
-        if (try ttlFlag(args, &i, "--dirty-ttl")) |n| {
-            cfg.dirty_ttl_s = n;
-            continue;
-        }
-        if (try ttlFlag(args, &i, "--hoot-ttl")) |n| {
-            cfg.hoot_ttl_s = n;
-            continue;
-        }
-        if (try ttlFlag(args, &i, "--may-ttl")) |n| {
-            cfg.may_ttl_s = n;
-            continue;
-        }
-        if (try ttlFlag(args, &i, "--codex-ttl")) |n| {
-            cfg.codex_ttl_s = n;
-            continue;
-        }
-        if (try ttlFlag(args, &i, "--cache-warn")) |n| {
-            cfg.cache_warn_min = n;
-            continue;
-        }
-        if (try ttlFlag(args, &i, "--pace-ttl")) |n| {
-            cfg.pace_ttl_s = n;
-            continue;
-        }
-        if (try valueFlag(args, &i, "--source")) |s| {
-            cfg.source = s;
-            continue;
-        }
-        if (try valueFlag(args, &i, "--sources")) |s| {
-            cfg.sources = try sources_mod.parse(arena, s);
-            continue;
-        }
-        return error.UnknownFlag;
+        parseValueFlag(arena, args, &i, &cfg) catch |err| {
+            const diagnostic = flag_error orelse return err;
+            if (diagnostic.* == null) diagnostic.* = err;
+        };
     }
     return cfg;
+}
+
+fn parseValueFlag(arena: std.mem.Allocator, args: []const [:0]const u8, i: *usize, cfg: *Config) !void {
+    if (try ttlFlag(args, i, "--dirty-ttl")) |n| {
+        cfg.dirty_ttl_s = n;
+        return;
+    }
+    if (try ttlFlag(args, i, "--hoot-ttl")) |n| {
+        cfg.hoot_ttl_s = n;
+        return;
+    }
+    if (try ttlFlag(args, i, "--may-ttl")) |n| {
+        cfg.may_ttl_s = n;
+        return;
+    }
+    if (try ttlFlag(args, i, "--codex-ttl")) |n| {
+        cfg.codex_ttl_s = n;
+        return;
+    }
+    if (try ttlFlag(args, i, "--cache-warn")) |n| {
+        cfg.cache_warn_min = n;
+        return;
+    }
+    if (try ttlFlag(args, i, "--pace-ttl")) |n| {
+        cfg.pace_ttl_s = n;
+        return;
+    }
+    if (try valueFlag(args, i, "--source")) |s| {
+        cfg.source = s;
+        return;
+    }
+    if (try valueFlag(args, i, "--sources")) |s| {
+        cfg.sources = try sources_mod.parse(arena, s);
+        return;
+    }
+    return error.UnknownFlag;
 }
 
 fn envTtl(env: *std.process.Environ.Map, name: []const u8) ?u32 {
@@ -390,9 +406,11 @@ fn ttlFlag(args: []const [:0]const u8, i: *usize, name: []const u8) !?u32 {
 fn valueFlag(args: []const [:0]const u8, i: *usize, name: []const u8) !?[]const u8 {
     const a = args[i.*];
     if (std.mem.eql(u8, a, name)) {
+        if (i.* + 1 >= args.len) return error.MissingValue;
+        const next = args[i.* + 1];
+        if (std.mem.startsWith(u8, next, "--") or std.mem.eql(u8, next, "-h")) return error.MissingValue;
         i.* += 1;
-        if (i.* >= args.len) return error.MissingValue;
-        return args[i.*];
+        return next;
     }
     if (a.len > name.len and std.mem.startsWith(u8, a, name) and a[name.len] == '=') {
         return a[name.len + 1 ..];
@@ -1173,51 +1191,51 @@ test "the hoot badge is opt-in, and --no-hoot wins over the environment" {
     var a = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer a.deinit();
     var env: std.process.Environ.Map = .init(a.allocator());
-    try std.testing.expect(!(try parseArgs(a.allocator(), &.{}, &env)).?.check_hoot);
-    try std.testing.expect((try parseArgs(a.allocator(), &.{"--hoot"}, &env)).?.check_hoot);
+    try std.testing.expect(!(try parseArgs(a.allocator(), &.{}, &env, null)).?.check_hoot);
+    try std.testing.expect((try parseArgs(a.allocator(), &.{"--hoot"}, &env, null)).?.check_hoot);
     try env.put("GAZE_HOOT", "1");
-    try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env)).?.check_hoot);
-    try std.testing.expect(!(try parseArgs(a.allocator(), &.{"--no-hoot"}, &env)).?.check_hoot);
+    try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env, null)).?.check_hoot);
+    try std.testing.expect(!(try parseArgs(a.allocator(), &.{"--no-hoot"}, &env, null)).?.check_hoot);
 }
 
 test "the may badge is opt-in, and --no-may wins over the environment" {
     var a = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer a.deinit();
     var env: std.process.Environ.Map = .init(a.allocator());
-    try std.testing.expect(!(try parseArgs(a.allocator(), &.{}, &env)).?.check_may);
-    try std.testing.expect((try parseArgs(a.allocator(), &.{"--may"}, &env)).?.check_may);
-    try std.testing.expectEqual(@as(u32, 5), (try parseArgs(a.allocator(), &.{"--may-ttl=5"}, &env)).?.may_ttl_s);
+    try std.testing.expect(!(try parseArgs(a.allocator(), &.{}, &env, null)).?.check_may);
+    try std.testing.expect((try parseArgs(a.allocator(), &.{"--may"}, &env, null)).?.check_may);
+    try std.testing.expectEqual(@as(u32, 5), (try parseArgs(a.allocator(), &.{"--may-ttl=5"}, &env, null)).?.may_ttl_s);
     try env.put("GAZE_MAY", "1");
     try env.put("GAZE_MAY_TTL", "7");
-    const from_env = (try parseArgs(a.allocator(), &.{}, &env)).?;
+    const from_env = (try parseArgs(a.allocator(), &.{}, &env, null)).?;
     try std.testing.expect(from_env.check_may);
     try std.testing.expectEqual(@as(u32, 7), from_env.may_ttl_s);
-    try std.testing.expect(!(try parseArgs(a.allocator(), &.{"--no-may"}, &env)).?.check_may);
+    try std.testing.expect(!(try parseArgs(a.allocator(), &.{"--no-may"}, &env, null)).?.check_may);
 }
 
 test "peer pace is opt-in" {
     var a = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer a.deinit();
     var env: std.process.Environ.Map = .init(a.allocator());
-    try std.testing.expect(!(try parseArgs(a.allocator(), &.{}, &env)).?.peer_pace);
-    try std.testing.expect((try parseArgs(a.allocator(), &.{"--peer-pace"}, &env)).?.peer_pace);
+    try std.testing.expect(!(try parseArgs(a.allocator(), &.{}, &env, null)).?.peer_pace);
+    try std.testing.expect((try parseArgs(a.allocator(), &.{"--peer-pace"}, &env, null)).?.peer_pace);
     try env.put("GAZE_PEER_PACE", "1");
-    try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env)).?.peer_pace);
+    try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env, null)).?.peer_pace);
 }
 
 test "sources come from GAZE_SOURCES, --sources wins, a bad env degrades to auto" {
     var a = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer a.deinit();
     var env: std.process.Environ.Map = .init(a.allocator());
-    try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env)).?.sources.isAuto());
+    try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env, null)).?.sources.isAuto());
     try env.put("GAZE_SOURCES", "claude,zai");
-    const from_env = (try parseArgs(a.allocator(), &.{}, &env)).?.sources;
+    const from_env = (try parseArgs(a.allocator(), &.{}, &env, null)).?.sources;
     try std.testing.expect(from_env.allows("zai") and !from_env.allows("codex"));
-    const from_flag = (try parseArgs(a.allocator(), &.{ "--sources", "codex" }, &env)).?.sources;
+    const from_flag = (try parseArgs(a.allocator(), &.{ "--sources", "codex" }, &env, null)).?.sources;
     try std.testing.expect(from_flag.allows("codex") and !from_flag.allows("zai"));
-    try std.testing.expectError(error.UnknownSource, parseArgs(a.allocator(), &.{ "--sources", "gpt" }, &env));
+    try std.testing.expectError(error.UnknownSource, parseArgs(a.allocator(), &.{ "--sources", "gpt" }, &env, null));
     try env.put("GAZE_SOURCES", "gpt");
-    try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env)).?.sources.isAuto());
+    try std.testing.expect((try parseArgs(a.allocator(), &.{}, &env, null)).?.sources.isAuto());
 }
 
 test "the line's own GAZE_LINE_SOURCES beats GAZE_SOURCES, and --sources beats both" {
@@ -1226,9 +1244,9 @@ test "the line's own GAZE_LINE_SOURCES beats GAZE_SOURCES, and --sources beats b
     var env: std.process.Environ.Map = .init(a.allocator());
     try env.put("GAZE_SOURCES", "claude,codex,agy,zai");
     try env.put("GAZE_LINE_SOURCES", "zai,codex");
-    const line = (try parseArgs(a.allocator(), &.{}, &env)).?.sources;
+    const line = (try parseArgs(a.allocator(), &.{}, &env, null)).?.sources;
     try std.testing.expect(line.allows("zai") and line.allows("codex") and !line.allows("agy"));
-    const flag = (try parseArgs(a.allocator(), &.{ "--sources", "agy" }, &env)).?.sources;
+    const flag = (try parseArgs(a.allocator(), &.{ "--sources", "agy" }, &env, null)).?.sources;
     try std.testing.expect(flag.allows("agy") and !flag.allows("zai"));
 }
 

@@ -6,6 +6,65 @@ const stdio = @import("stdio.zig");
 
 const Outcome = struct { code: u8, stderr: []const u8 };
 
+fn renderPayload(a: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, argv: []const []const u8, payload: []const u8) !std.process.RunResult {
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .create_no_window = true,
+    });
+    defer child.kill(io);
+    try child.stdin.?.writeStreamingAll(io, payload);
+    child.stdin.?.close(io);
+    child.stdin = null;
+    var stdout_buf: [4096]u8 = undefined;
+    var stderr_buf: [4096]u8 = undefined;
+    var stdout_reader = child.stdout.?.readerStreaming(io, &stdout_buf);
+    var stderr_reader = child.stderr.?.readerStreaming(io, &stderr_buf);
+    const stdout = try stdout_reader.interface.allocRemaining(a, .limited(8192));
+    const stderr = try stderr_reader.interface.allocRemaining(a, .limited(8192));
+    return .{ .term = try child.wait(io), .stdout = stdout, .stderr = stderr };
+}
+
+fn checkBadFlags(a: std.mem.Allocator, io: Io, gaze: []const u8, root: []const u8) !void {
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    const alias_root = try std.fs.path.join(a, &.{ root, "owl" });
+    try env.put("NIX_ALIAS", "owl");
+    try env.put("NIX_ALIAS_PATH", alias_root);
+    try env.put("GAZE_QUOTA_DIR", root);
+    const flags = [_][]const u8{ gaze, "--no-dirty", "--no-quota-log", "--no-peers", "--no-pace" };
+    for ([_][]const u8{ "owl", "owl-extra", "outside" }, 0..) |name, i| {
+        const repo = try std.fs.path.join(a, &.{ root, name });
+        const git_dir = try std.fs.path.join(a, &.{ repo, ".git" });
+        try Io.Dir.cwd().createDirPath(io, git_dir);
+        try Io.Dir.cwd().writeFile(io, .{
+            .sub_path = try std.fs.path.join(a, &.{ git_dir, "HEAD" }),
+            .data = if (i == 2) "0123456789abcdef0123456789abcdef01234567\n" else "ref: refs/heads/fake-branch\n",
+        });
+        const payload = try std.json.Stringify.valueAlloc(a, .{
+            .cwd = repo,
+            .model = .{ .display_name = "Fixture" },
+            .cost = .{ .total_cost_usd = @as(f64, if (i == 0) 0 else 0.001) },
+        }, .{});
+        const expected = try renderPayload(a, io, &env, &flags, payload);
+        if (expected.term != .exited or expected.term.exited != 0 or expected.stderr.len != 0 or
+            std.mem.indexOf(u8, expected.stdout, "Fixture") == null)
+            return error.MissingReferenceStatusLine;
+
+        for ([_][]const []const u8{ &.{"--dirty-ttl=5s"}, &.{"--sources=gemini"}, &.{"--unknown"}, &.{"--pace-ttl"} }) |bad| {
+            const argv = try std.mem.concat(a, []const u8, &.{ flags[0..1], bad, flags[1..] });
+            const actual = try renderPayload(a, io, &env, argv, payload);
+            if (actual.term != .exited or actual.term.exited != 0 or
+                !std.mem.eql(u8, expected.stdout, actual.stdout) or
+                !std.mem.startsWith(u8, actual.stderr, "gaze: invalid flag"))
+                return error.BadFlagChangedStatusLine;
+        }
+    }
+}
+
 /// `argv` with a stdout nobody reads and `payload` on stdin (NUL when empty):
 /// the pipe's read end is closed as soon as the child exists, so everything it
 /// writes meets a closed pipe.
@@ -130,6 +189,7 @@ pub fn main(init: std.process.Init) !void {
     try init.environ_map.put("GAZE_QUOTA_NOW", "1200");
     try init.environ_map.put("GAZE_SOURCES", "claude");
     const env = init.environ_map;
+    try checkBadFlags(a, io, gaze, root);
 
     if (builtin.os.tag == .windows) {
         // std opens the parent ends of stdout and stderr for overlapped I/O,
