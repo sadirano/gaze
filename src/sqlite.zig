@@ -1,6 +1,15 @@
 const std = @import("std");
 const c = @import("sqlite_c");
 
+/// SQLITE_TRANSIENT is the destructor `(void (*)(void *))-1`. Zig rejects that
+/// address as a function pointer on aarch64, so these bindings take the
+/// destructor as an integer of the same size.
+const bind = struct {
+    const transient: isize = -1;
+    const text = @extern(*const fn (?*c.sqlite3_stmt, c_int, [*]const u8, c_int, isize) callconv(.c) c_int, .{ .name = "sqlite3_bind_text" });
+    const blob = @extern(*const fn (?*c.sqlite3_stmt, c_int, ?*const anyopaque, c_int, isize) callconv(.c) c_int, .{ .name = "sqlite3_bind_blob" });
+};
+
 /// A SQLite failure is `error.Sqlite`; `message()` contains the SQLite text.
 /// The caller serializes access to a Db and its statements.
 pub const Db = struct {
@@ -154,12 +163,12 @@ pub const Statement = struct {
 
     pub fn bindText(s: *Statement, index: c_int, value: []const u8) !void {
         if (value.len > std.math.maxInt(c_int)) return error.TooLarge;
-        try s.db.check(c.sqlite3_bind_text(s.handle, index, value.ptr, @intCast(value.len), c.SQLITE_TRANSIENT));
+        try s.db.check(bind.text(s.handle, index, value.ptr, @intCast(value.len), bind.transient));
     }
 
     pub fn bindBlob(s: *Statement, index: c_int, value: []const u8) !void {
         if (value.len > std.math.maxInt(c_int)) return error.TooLarge;
-        try s.db.check(c.sqlite3_bind_blob(s.handle, index, value.ptr, @intCast(value.len), c.SQLITE_TRANSIENT));
+        try s.db.check(bind.blob(s.handle, index, value.ptr, @intCast(value.len), bind.transient));
     }
 
     pub fn bindNull(s: *Statement, index: c_int) !void {
