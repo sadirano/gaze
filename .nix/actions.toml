@@ -17,5 +17,7 @@ codex-reset = "gaze codex-reset {args}"
 
 # Globally runnable via ~/.nix/bin (installed by `nix --sync-bin`).
 [bin]
+# Claude Code status line and quota reports.
 gaze = "zig-out/bin/gaze.exe"
+# Queries quota history through SQLite.
 gaze-db = "zig-out/bin/gaze-db.exe"
