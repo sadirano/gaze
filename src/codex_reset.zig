@@ -186,7 +186,7 @@ pub fn checkLog(a: Allocator, io: Io, dir: []const u8, now: i64, notify: NotifyF
 /// never an empty or cut-off one that would read as seeded or as no state.
 fn writeAtomic(a: Allocator, io: Io, dir: []const u8, path: []const u8, data: []const u8) !void {
     try Io.Dir.cwd().createDirPath(io, dir);
-    const tmp_path = try std.fmt.allocPrint(a, "{s}.tmp", .{path});
+    const tmp_path = try uniqueTmpPath(a, io, path);
     {
         const file = try Io.Dir.cwd().createFile(io, tmp_path, .{});
         defer file.close(io);
@@ -199,6 +199,14 @@ fn writeAtomic(a: Allocator, io: Io, dir: []const u8, path: []const u8, data: []
         Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
         return err;
     };
+}
+
+/// `<path>.<random>.tmp`: concurrent writers of one file never share a scratch
+/// file, which would mix their bytes and rename the mix into place.
+fn uniqueTmpPath(a: Allocator, io: Io, path: []const u8) ![]const u8 {
+    var bytes: [8]u8 = undefined;
+    io.random(&bytes);
+    return std.fmt.allocPrint(a, "{s}.{x}.tmp", .{ path, std.mem.readInt(u64, &bytes, .little) });
 }
 
 // ----------------------------------------------------------- the news check
@@ -247,12 +255,26 @@ fn validSlug(s: []const u8) bool {
     return true;
 }
 
+/// "reset" starting a word: "Usage reset early", "Resets moved", "resetting",
+/// but not "Model presets broken".
 fn mentionsReset(title: []const u8) bool {
     var i: usize = 0;
     while (i + 5 <= title.len) : (i += 1) {
+        if (i > 0 and std.ascii.isAlphanumeric(title[i - 1])) continue;
         if (std.ascii.startsWithIgnoreCase(title[i..], "reset")) return true;
     }
     return false;
+}
+
+test "mentionsReset matches the word, not a word that contains it" {
+    try std.testing.expect(mentionsReset("Reset"));
+    try std.testing.expect(mentionsReset("Usage limits reset early?"));
+    try std.testing.expect(mentionsReset("Weekly RESETS moved"));
+    try std.testing.expect(mentionsReset("rate-limit resetting twice"));
+    try std.testing.expect(mentionsReset("(reset) 5h window"));
+    try std.testing.expect(!mentionsReset("Model presets broken"));
+    try std.testing.expect(!mentionsReset("Preset"));
+    try std.testing.expect(!mentionsReset("rese"));
 }
 
 fn printable(a: Allocator, s: []const u8, max: usize) ![]const u8 {
@@ -497,7 +519,7 @@ test "checkNews trims the seen list to the newest 500 URLs" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const dir = try tmpPath(a, &tmp, io);
 
@@ -516,7 +538,7 @@ test "checkNews trims the seen list to the newest 500 URLs" {
     try std.testing.expect(std.mem.startsWith(u8, seen, "https://community.openai.com/t/old/1\n"));
     try std.testing.expect(std.mem.endsWith(u8, seen, "https://community.openai.com/t/weekly-reset-moved/10\n"));
     // The write went through a .tmp file that the rename consumed.
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "codex-reset-seen.txt.tmp", .{}));
+    try expectNoTmp(io, tmp.dir);
 }
 
 test "checkNews treats an empty seen file as seeded and keeps corrupt lines as unknown URLs" {
@@ -565,7 +587,7 @@ test "checkLog reads an empty or corrupt state as none and falls back to the loo
     const a = arena.allocator();
     const io = std.testing.io;
     for ([_][]const u8{ "", "not a number\n", "\x00\xff\xfe" }) |state| {
-        var tmp = std.testing.tmpDir(.{});
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const dir = try tmpPath(a, &tmp, io);
         try tmp.dir.writeFile(io, .{ .sub_path = "quota-codex.log", .data = "1000\t5h=40@9000\t7d=60@500000\n" ++
@@ -580,7 +602,7 @@ test "checkLog reads an empty or corrupt state as none and falls back to the loo
         try std.testing.expectEqual(@as(usize, 1), note_count);
         const written = try tmp.dir.readFileAlloc(io, "codex-reset.state", a, .limited(64));
         try std.testing.expectEqualStrings("2000\n", written);
-        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "codex-reset.state.tmp", .{}));
+        try expectNoTmp(io, tmp.dir);
         try checkLog(a, io, dir, 4000, recordNote);
         try std.testing.expectEqual(@as(usize, 1), note_count);
     }
@@ -601,4 +623,9 @@ test "parseHits reduces a multi-byte UTF-8 title to ASCII within 100 bytes" {
     try std.testing.expectEqual(@as(usize, 100), hits[1].title.len);
     for (hits) |h| for (h.title) |c| try std.testing.expect(c >= 0x20 and c < 0x7f);
     try std.testing.expect(std.mem.startsWith(u8, hits[1].title, "R??initialisation reset "));
+}
+
+fn expectNoTmp(io: Io, dir: Io.Dir) !void {
+    var it = dir.iterate();
+    while (try it.next(io)) |e| try std.testing.expect(!std.mem.endsWith(u8, e.name, ".tmp"));
 }

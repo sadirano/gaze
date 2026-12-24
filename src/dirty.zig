@@ -81,23 +81,42 @@ fn decode(v: []const u8) State {
 /// cold working tree then shows no flag rather than stalling the line.
 const git_timeout_ms = 1000;
 
-/// One `git status --porcelain` run. Any entry at all means dirty. Failure to
-/// run git (absent, or no longer a repo) is `unknown`, which the caller renders
-/// as no indicator rather than a wrong one.
+/// One `git status --porcelain` run. Any entry at all means dirty, so the
+/// first stdout byte answers: past it the run stops, and a tree whose listing
+/// would be megabytes (an untracked `node_modules`) reads dirty instead of
+/// failing into a blank flag that looks clean. Failure to run git (absent, or
+/// no longer a repo) is `unknown`, which the caller renders as no indicator
+/// rather than a wrong one.
 fn runGit(arena: std.mem.Allocator, io: Io, work_dir: []const u8) State {
-    const res = std.process.run(arena, io, .{
+    return classify(std.process.run(arena, io, .{
         .argv = &.{ "git", "--no-optional-locks", "status", "--porcelain=v1" },
         .cwd = .{ .path = work_dir },
-        .stdout_limit = .limited(1 << 20),
-        .stderr_limit = .limited(4096),
+        .stdout_limit = .limited(0),
+        // Generous, so an overflow is stdout's: git's warnings never add up
+        // to this, and stderr is otherwise unused.
+        .stderr_limit = .limited(1 << 20),
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(git_timeout_ms), .clock = .awake } },
-    }) catch return .unknown;
+    }));
+}
 
+/// The flag a `git status` run's outcome means. `StreamTooLong` is stdout
+/// passing its limit, which only an entry can do.
+fn classify(outcome: std.process.RunError!std.process.RunResult) State {
+    const res = outcome catch |err| return if (err == error.StreamTooLong) .dirty else .unknown;
     switch (res.term) {
         .exited => |code| if (code != 0) return .unknown,
         else => return .unknown,
     }
     return if (std.mem.trim(u8, res.stdout, " \t\r\n").len > 0) .dirty else .clean;
+}
+
+test "a listing too long to hold is dirty, not blank" {
+    try std.testing.expectEqual(State.dirty, classify(error.StreamTooLong));
+    try std.testing.expectEqual(State.unknown, classify(error.Timeout));
+    try std.testing.expectEqual(State.unknown, classify(error.FileNotFound));
+    var none: [0]u8 = .{};
+    try std.testing.expectEqual(State.clean, classify(.{ .term = .{ .exited = 0 }, .stdout = &none, .stderr = &none }));
+    try std.testing.expectEqual(State.unknown, classify(.{ .term = .{ .exited = 128 }, .stdout = &none, .stderr = &none }));
 }
 
 const CountingRunner = struct {

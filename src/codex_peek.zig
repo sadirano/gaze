@@ -79,44 +79,80 @@ pub const Sample = struct {
     observed: i64,
 };
 
+/// How many day folders to read, newest first. The day before the newest is
+/// read too: a session that began yesterday and is still running writes into
+/// yesterday's folder, and once anything creates today's it would otherwise
+/// never be read again.
+const day_folders = 2;
+
 /// The newest quota sample Codex has written, or null when there is none.
+///
+/// Newest means the latest recorded sample, not the latest session start: a
+/// long interactive session keeps writing while a short `codex exec` started
+/// after it has long finished, so every candidate is read and the one with the
+/// greatest `observed` wins.
 pub fn sample(arena: std.mem.Allocator, io: Io, home: []const u8) ?Sample {
     const sessions = std.fmt.allocPrint(arena, "{s}{c}.codex{c}sessions", .{
         home, std.fs.path.sep, std.fs.path.sep,
     }) catch return null;
 
-    // year, then month, then day: three tiny listings, and no date arithmetic or
+    // year, then month, then day: tiny listings, and no date arithmetic or
     // timezone to get wrong. It also lands on the right day when Codex last ran
-    // last week.
-    var dir = Io.Dir.cwd().openDir(io, sessions, .{ .iterate = true }) catch return null;
-    defer dir.close(io);
-    for (0..3) |_| {
-        const newest = greatestEntry(arena, io, dir, .directory) orelse return null;
-        const next = dir.openDir(io, newest, .{ .iterate = true }) catch return null;
-        dir.close(io);
-        dir = next;
-    }
+    // last week, and the previous folder across a month or year boundary.
+    var root = Io.Dir.cwd().openDir(io, sessions, .{ .iterate = true }) catch return null;
+    defer root.close(io);
+    var days: [day_folders]Io.Dir = undefined;
+    var n_days: usize = 0;
+    defer for (days[0..n_days]) |d| d.close(io);
+    collectDays(arena, io, root, 0, &days, &n_days);
 
-    var names: [candidates][]const u8 = undefined;
-    const found = greatestFiles(arena, io, dir, &names);
-    for (names[0..found]) |name| {
-        if (readSample(arena, io, dir, name)) |w| return w;
-    }
-    return null;
-}
-
-/// The lexically greatest entry of `kind`, copied out of the iterator's buffer.
-/// Rollout names begin with an ISO timestamp, so lexical order is chronological
-/// order and no entry has to be stat'ed to find the newest.
-fn greatestEntry(arena: std.mem.Allocator, io: Io, dir: Io.Dir, kind: Io.File.Kind) ?[]const u8 {
-    var best: ?[]const u8 = null;
-    var it = dir.iterate();
-    while (it.next(io) catch return best) |entry| {
-        if (entry.kind != kind) continue;
-        if (best) |b| if (!std.mem.lessThan(u8, b, entry.name)) continue;
-        best = arena.dupe(u8, entry.name) catch return best;
+    var best: ?Sample = null;
+    for (days[0..n_days]) |day| {
+        var names: [candidates][]const u8 = undefined;
+        const found = greatestFiles(arena, io, day, &names);
+        for (names[0..found]) |name| {
+            const s = readSample(arena, io, day, name) orelse continue;
+            if (best == null or s.observed > best.?.observed) best = s;
+        }
     }
     return best;
+}
+
+/// Open the newest day folders under `dir` (the sessions root at depth 0) into
+/// `out`, newest first, until it is full or the tree runs out.
+fn collectDays(arena: std.mem.Allocator, io: Io, dir: Io.Dir, depth: u2, out: []Io.Dir, n: *usize) void {
+    for (datedDirs(arena, io, dir)) |name| {
+        if (n.* == out.len) return;
+        const sub = dir.openDir(io, name, .{ .iterate = true }) catch continue;
+        if (depth == 2) {
+            out[n.*] = sub;
+            n.* += 1;
+            continue;
+        }
+        collectDays(arena, io, sub, depth + 1, out, n);
+        sub.close(io);
+    }
+}
+
+/// The all-digit subfolder names of `dir`, greatest first. Rollout folders are
+/// `<year>/<month>/<day>`, zero-padded, so lexical order is chronological; a
+/// folder named anything else (`backup`, say) would sort above every year and
+/// dead-end the walk, so it is skipped.
+fn datedDirs(arena: std.mem.Allocator, io: Io, dir: Io.Dir) []const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        if (!allDigits(entry.name)) continue;
+        const name = arena.dupe(u8, entry.name) catch break;
+        list.append(arena, name) catch break;
+    }
+    std.mem.sort([]const u8, list.items, {}, struct {
+        fn gt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, b, a);
+        }
+    }.gt);
+    return list.items;
 }
 
 /// The `candidates` greatest rollout names, newest first. Returns how many were
@@ -180,6 +216,12 @@ pub fn parseTail(arena: std.mem.Allocator, tail: []const u8) ?Found {
         return .{ .windows = w, .observed = recordTime(tail[line_start..at]) };
     }
     return null;
+}
+
+fn allDigits(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
 }
 
 /// Plain decimal digits as a number; null on anything else, signs included.
@@ -447,4 +489,37 @@ test "refresh files a sample under Codex's time and never moves the log back" {
     refresh(g, io, home, quota_dir, home, 0, later + 60);
     const kept = try tmp.dir.readFileAlloc(io, "q/quota-codex.log", g, .limited(4096));
     try std.testing.expectEqualStrings("1789900000\t5h=96@1789943916\t7d=15@1790530716\n", kept);
+}
+
+fn rolloutAt(comptime iso: []const u8, comptime pct: []const u8) []const u8 {
+    return "{\"timestamp\":\"" ++ iso ++ "\",\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":" ++ pct ++ ",\"window_minutes\":300,\"resets_at\":1789943916}}}}\n";
+}
+
+test "sample keeps the newest recorded sample across sessions and the previous day" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const g = a.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    // A long session began the evening before (across a month boundary) and
+    // is still writing; a short exec started today and finished early.
+    try tmp.dir.createDirPath(io, ".codex/sessions/2026/08/31");
+    try tmp.dir.createDirPath(io, ".codex/sessions/2026/09/01");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".codex/sessions/2026/08/31/rollout-2026-08-31T23-00-00-long.jsonl", .data = rolloutAt("2026-09-01T11:00:00Z", "60") });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".codex/sessions/2026/09/01/rollout-2026-09-01T09-00-00-exec.jsonl", .data = rolloutAt("2026-09-01T09:05:00Z", "40") });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".codex/sessions/2026/09/01/rollout-2026-09-01T10-00-00-new.jsonl", .data = "{\"type\":\"session_meta\"}\n" });
+    // A folder that is not a date sorts above every year and must not win.
+    try tmp.dir.createDirPath(io, ".codex/sessions/backup/x/y");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".codex/sessions/backup/x/y/rollout-z.jsonl", .data = rolloutAt("2026-09-02T00:00:00Z", "1") });
+
+    const s = sample(g, io, home).?;
+    try std.testing.expectEqual(@as(i64, 60), s.windows[0].pct);
+    try std.testing.expectEqual(parseIsoUtc("2026-09-01T11:00:00Z").?, s.observed);
+
+    // Within one day, the session that started later but stopped earlier loses.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".codex/sessions/2026/09/01/rollout-2026-09-01T08-00-00-int.jsonl", .data = rolloutAt("2026-09-01T12:00:00Z", "70") });
+    try std.testing.expectEqual(@as(i64, 70), sample(g, io, home).?.windows[0].pct);
 }

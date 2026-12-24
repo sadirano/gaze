@@ -618,7 +618,42 @@ fn append(io: Io, path: []const u8, bytes: []const u8) !void {
     const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .read = true });
     defer file.close(io);
     const st = try file.stat(io);
-    try file.writePositionalAll(io, bytes, st.size);
+    var at = st.size;
+    // A crash or a full disk can leave the last line cut off. Appending
+    // straight after it would merge two records into one row under the old
+    // line's time, so the torn line is closed first and stays a bad row alone.
+    if (at > 0) {
+        var last: [1]u8 = undefined;
+        const n = try file.readPositionalAll(io, &last, at - 1);
+        if (n == 1 and last[0] != '\n') {
+            try file.writePositionalAll(io, "\n", at);
+            at += 1;
+        }
+    }
+    try file.writePositionalAll(io, bytes, at);
+}
+
+test "append closes a cut-off last line before writing" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fs.path.join(a, &.{ root, "quota-x.log" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "quota-x.log", .data = "1000\t5h=4@17899" });
+    try append(io, path, "1100\t5h=5@1789942200\n");
+    const got = try tmp.dir.readFileAlloc(io, "quota-x.log", a, .limited(4096));
+    try std.testing.expectEqualStrings("1000\t5h=4@17899\n1100\t5h=5@1789942200\n", got);
+    try std.testing.expectEqual(@as(?i64, 1100), lastLogTime(io, path));
+    // A whole last line, or a new file, is appended to as before.
+    try append(io, path, "1200\t5h=6@1789942200\n");
+    const empty = try std.fs.path.join(a, &.{ root, "quota-y.log" });
+    try append(io, empty, "1\n");
+    try std.testing.expectEqualStrings("1\n", try tmp.dir.readFileAlloc(io, "quota-y.log", a, .limited(64)));
+    try std.testing.expectEqual(@as(?i64, 1200), lastLogTime(io, path));
 }
 
 // ------------------------------------------------------------------- tests

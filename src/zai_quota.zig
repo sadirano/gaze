@@ -280,7 +280,7 @@ fn tryRecordResponse(a: Allocator, io: Io, directory: []const u8, raw: []const u
 fn writeLevel(a: Allocator, io: Io, directory: []const u8, level: []const u8) void {
     if (level.len == 0) return;
     const path = std.fmt.allocPrint(a, "{s}{c}{s}", .{ directory, std.fs.path.sep, level_name }) catch return;
-    const tmp_path = std.fmt.allocPrint(a, "{s}.tmp", .{path}) catch return;
+    const tmp_path = uniqueTmpPath(a, io, path) catch return;
     {
         const file = Io.Dir.cwd().createFile(io, tmp_path, .{}) catch return;
         defer file.close(io);
@@ -289,6 +289,14 @@ fn writeLevel(a: Allocator, io: Io, directory: []const u8, level: []const u8) vo
     Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io) catch {
         Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
     };
+}
+
+/// `<path>.<random>.tmp`: concurrent writers of one file never share a scratch
+/// file, which would mix their bytes and rename the mix into place.
+fn uniqueTmpPath(a: Allocator, io: Io, path: []const u8) ![]const u8 {
+    var bytes: [8]u8 = undefined;
+    io.random(&bytes);
+    return std.fmt.allocPrint(a, "{s}.{x}.tmp", .{ path, std.mem.readInt(u64, &bytes, .little) });
 }
 
 /// The fallback ratio (weekly points per 5h point) until the log has taught
@@ -610,7 +618,7 @@ test "the level file moves only after the record lands, and atomically" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const io = std.testing.io;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -630,13 +638,13 @@ test "the level file moves only after the record lands, and atomically" {
     try std.testing.expectError(error.SampleNotRecorded, tryRecordResponse(a, io, dir, pro, 5000, 0));
     try std.testing.expectEqualStrings("lite", readLevel(a, io, dir));
     // The atomic replace never leaves its temp behind.
-    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, level_name ++ ".tmp", .{}));
+    try expectNoTmp(io, tmp.dir);
     lock.close(io);
 
     // Once the record lands, the level moves and no temp remains either.
     try tryRecordResponse(a, io, dir, pro, 6000, 0);
     try std.testing.expectEqualStrings("pro", readLevel(a, io, dir));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, level_name ++ ".tmp", .{}));
+    try expectNoTmp(io, tmp.dir);
 }
 
 test "keyFromFile reads the trimmed file GAZE_ZAI_KEY_FILE names" {
@@ -753,4 +761,9 @@ test "parseArgs validates flags and timeout" {
     try std.testing.expectError(error.InvalidTimeout, parseArgs(&.{ "--timeout", "0" }));
     try std.testing.expectError(error.MissingArgument, parseArgs(&.{"--directory"}));
     try std.testing.expectError(error.UnknownArgument, parseArgs(&.{ "--wat", "x" }));
+}
+
+fn expectNoTmp(io: Io, dir: Io.Dir) !void {
+    var it = dir.iterate();
+    while (try it.next(io)) |e| try std.testing.expect(!std.mem.endsWith(u8, e.name, ".tmp"));
 }
