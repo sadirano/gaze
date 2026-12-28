@@ -263,7 +263,7 @@ fn tryRecordUsage(a: Allocator, io: Io, directory: []const u8, raw: []const u8, 
     const windows = try parse(parsed.value, now);
     // An explicit ask always lands a line, changed or not: the report reads the
     // log's age to know when to ask again.
-    quota.record(a, io, directory, .{ .source = source, .now = now, .windows = &windows }, 0);
+    quota.record(a, io, directory, .{ .source = source, .now = now, .windows = &windows, .direct = true }, 0);
     const log_path = try std.fs.path.join(a, &.{ directory, log_name });
     const ts = quota.lastLogTime(io, log_path) orelse return error.SampleNotRecorded;
     if (@abs(@as(i128, now) - ts) > 310) return error.SampleNotRecorded;

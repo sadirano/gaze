@@ -61,7 +61,7 @@ const Point = quota.Reading;
 /// `present` marks the fields the line itself carried. Reconciliation may
 /// fill `fields` with a reading carried from an earlier row; the report's 5h
 /// stands only on a reading its own row stated.
-pub const Row = struct { ts: i64, fields: [names.len]?Point = @splat(null), present: [names.len]bool = @splat(false) };
+pub const Row = struct { ts: i64, fields: [names.len]?Point = @splat(null), present: [names.len]bool = @splat(false), direct: bool = false };
 pub const Rows = []const Row;
 const WindowKey = struct { short: i64, weekly: i64 };
 const Window = struct { first_short: i64, max_short: i64, first_week: i64, last_week: i64 };
@@ -141,6 +141,7 @@ pub fn parseLine(line: []const u8) ?Row {
     var row: Row = .{ .ts = ts };
     var item: ?[]const u8 = first;
     while (item) |field| : (item = parts.next()) {
+        if (std.mem.eql(u8, field, quota.direct_mark)) row.direct = true;
         const eq = std.mem.indexOfScalar(u8, field, '=') orelse continue;
         const value = field[eq + 1 ..];
         // The log format says "no reset known" by omitting the `@reset` half.
@@ -200,7 +201,7 @@ pub fn readLogTail(a: Allocator, io: Io, base: []const u8, tool: []const u8, max
     // Start without earlier context, while still expiring fields in the first row.
     var previous: [names.len]?Point = @splat(null);
     for (rows) |*row| {
-        quota.reconcileFields(&previous, &row.fields, row.ts);
+        quota.reconcileFields(&previous, &row.fields, row.ts, row.direct);
         previous = row.fields;
     }
     return rows;
@@ -746,6 +747,22 @@ test "readLogTail drops an unfinished final record" {
     try tmp.dir.writeFile(io, .{ .sub_path = "quota-claude.log", .data = "1100\t5h=30@9000" });
     try std.testing.expectEqual(@as(usize, 0), (try readLogTail(a, io, dir, "claude", 4096)).len);
 }
+test "readLogTail takes a drop only on a direct row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "quota-agy.log", .data = "1000\tgemini-5h=0@20000\tgemini-weekly=100@90000\n" ++
+        "1060\tgemini-5h=0@20000\tgemini-weekly=3@90000\n" ++
+        "1120\tgemini-5h=0@20000\tgemini-weekly=3@90000\t!direct\n" });
+    const rows = try readLogTail(a, io, dir, "agy", max_log);
+    try std.testing.expectEqual(@as(i64, 100), rows[1].fields[3].?.pct);
+    try std.testing.expectEqual(@as(i64, 3), rows[2].fields[3].?.pct);
+}
+
 test "readLogTail reconciles old Claude percentage flips" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -94,7 +94,10 @@ while a window runs, lower usage and missing readings cannot replace its last
 reading, unless the same sample raises another running window (only the
 freshest session can) and the drop exceeds `drop_noise_pct` (5 points, well above one-point rounding flips). Idle 0% windows also keep their reset against countdown jitter until
 usage appears, but a used window that reads 0% with a later reset was reset
-early and takes the new window at once. Reports, pace, and peers reconcile the log rows they read with
+early and takes the new window at once. A direct answer from the source
+(`Sample.direct`, set by `agy_quota.zig`) cannot be an idle session's replay, so it
+may lower a running window by itself: Agy refills an allowance without moving
+its reset. The row that did so carries `!direct`, which readers honour. Reports, pace, and peers reconcile the log rows they read with
 the same rule; old noisy rows stay on disk.
 
 **A payload shape is not guessable from the outside.** Set `GAZE_DUMP_PAYLOAD`

@@ -11,7 +11,8 @@ const stdio = @import("stdio.zig");
 /// half (Z AI's idle windows), so rows indexed before that lack them.
 /// 6: `report.names` dropped the retired Agy weekly-only bucket.
 /// 7: `report.names` dropped the Agy `3p` tier, which gaze no longer collects.
-pub const rule_version: i64 = 7;
+/// 8: a `!direct` row may lower a running window.
+pub const rule_version: i64 = 8;
 pub const schema_version: i64 = 1;
 const max_line = 4096;
 const chunk_size = 64 * 1024;
@@ -185,7 +186,7 @@ fn syncSource(a: Allocator, io: Io, db: *sqlite.Db, dir: []const u8, source: []c
                     skipped += 1;
                 } else if (report.parseLine(line[0..line_len])) |parsed| {
                     var row = parsed;
-                    quota.reconcileFields(&previous, &row.fields, row.ts);
+                    quota.reconcileFields(&previous, &row.fields, row.ts, row.direct);
                     previous = row.fields;
                     try record.bindText(1, source);
                     try record.bindI64(2, @intCast(line_start));

@@ -93,6 +93,10 @@ pub const Sample = struct {
     /// refresh already wrote; checked under the state lock so no writer can
     /// slip in between the check and the append.
     only_if_newer: bool = false,
+    /// The source itself answered just now, so this cannot be an idle
+    /// session's old reading: it may lower a running window by itself. After
+    /// reconciling, true only when it did, which is what the log marks.
+    direct: bool = false,
 };
 
 /// Tab-separated so it stays greppable and parses with a split: ASCII only, one
@@ -103,7 +107,8 @@ pub const Sample = struct {
 /// The `@<reset>` half is omitted when the payload did not say, so a field is
 /// either `name=pct` or `name=pct@reset` and never carries a filler value.
 /// `!obs=<unix seconds>` records the oldest carried observation when needed;
-/// `!` cannot occur in a sanitized window name.
+/// `!direct` marks a drop taken on the source's own answer, so a reader
+/// replaying the rules takes it too. `!` cannot occur in a sanitized window name.
 pub fn formatLine(buf: []u8, s: Sample) ![]const u8 {
     var n: usize = (try std.fmt.bufPrint(buf, "{d}", .{s.now})).len;
     for (s.windows, 0..) |w, i| {
@@ -118,9 +123,13 @@ pub fn formatLine(buf: []u8, s: Sample) ![]const u8 {
         try put(buf, &n, '\t');
         n += (try std.fmt.bufPrint(buf[n..], "!obs={d}", .{s.observed_at})).len;
     }
+    if (s.direct) n += (try std.fmt.bufPrint(buf[n..], "\t{s}", .{direct_mark})).len;
     try put(buf, &n, '\n');
     return buf[0..n];
 }
+
+/// The log field for `Sample.direct`.
+pub const direct_mark = "!direct";
 
 /// `bufPrint` and `writeName` still succeed when their text ends on the
 /// buffer's last byte, so the byte after them needs a check of its own.
@@ -182,7 +191,7 @@ pub fn advances(prev: ?Reading, incoming: ?Reading, now: i64) bool {
 pub const drop_noise_pct: i64 = 5;
 
 /// `reconcileWindow`, except that a `live` sample (one that advanced some
-/// window) may also lower a running window by more than `drop_noise_pct`:
+/// window, or a direct answer) may also lower a running window by more than `drop_noise_pct`:
 /// usage really can drop mid-window, with the reset unchanged.
 pub fn reconcileLive(prev: ?Reading, incoming: ?Reading, now: i64, live: bool) ?Reading {
     if (live) if (sameRunning(prev, incoming, now)) |pair| {
@@ -192,8 +201,9 @@ pub fn reconcileLive(prev: ?Reading, incoming: ?Reading, now: i64, live: bool) ?
 }
 
 /// Reconcile one log row's fields, in place, against the row before it.
-pub fn reconcileFields(prev: []const ?Reading, fields: []?Reading, now: i64) void {
-    var live = false;
+/// `direct` is the row's `!direct` mark.
+pub fn reconcileFields(prev: []const ?Reading, fields: []?Reading, now: i64, direct: bool) void {
+    var live = direct;
     for (prev, fields) |p, f| live = live or advances(p, f, now);
     for (prev, fields) |p, *f| f.* = reconcileLive(p, f.*, now, live);
 }
@@ -201,14 +211,38 @@ pub fn reconcileFields(prev: []const ?Reading, fields: []?Reading, now: i64) voi
 test "a sample that advances one window may lower another" {
     const prev = [_]?Reading{ .{ .pct = 85, .reset = 2000 }, .{ .pct = 99, .reset = 9000 } };
     var live = [_]?Reading{ .{ .pct = 86, .reset = 2000 }, .{ .pct = 51, .reset = 9000 } };
-    reconcileFields(&prev, &live, 1000);
+    reconcileFields(&prev, &live, 1000, false);
     try std.testing.expectEqualDeep([_]?Reading{ .{ .pct = 86, .reset = 2000 }, .{ .pct = 51, .reset = 9000 } }, live);
     var stale = [_]?Reading{ .{ .pct = 85, .reset = 2000 }, .{ .pct = 51, .reset = 9000 } };
-    reconcileFields(&prev, &stale, 1000);
+    reconcileFields(&prev, &stale, 1000, false);
     try std.testing.expectEqualDeep(prev, stale);
     var new_window = [_]?Reading{ .{ .pct = 1, .reset = 20000 }, .{ .pct = 51, .reset = 9000 } };
-    reconcileFields(&prev, &new_window, 1000);
+    reconcileFields(&prev, &new_window, 1000, false);
     try std.testing.expectEqual(@as(i64, 99), new_window[1].?.pct);
+}
+
+test "a direct answer lowers a running window while the other sits idle" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const full = [_]Window{ .{ .name = "gemini-5h", .pct = 0, .reset = 20000 }, .{ .name = "gemini-weekly", .pct = 100, .reset = 90000 } };
+    const refilled = [_]Window{ .{ .name = "gemini-5h", .pct = 0, .reset = 20000 }, .{ .name = "gemini-weekly", .pct = 3, .reset = 90000 } };
+    record(a, io, dir, .{ .now = 1000, .source = "agy", .windows = &full, .direct = true }, 0);
+    // A session's payload may be old, so it still cannot lower the window.
+    record(a, io, dir, .{ .now = 1060, .source = "agy", .windows = &refilled }, 0);
+    record(a, io, dir, .{ .now = 1120, .source = "agy", .windows = &refilled, .direct = true }, 0);
+    record(a, io, dir, .{ .now = 1180, .source = "agy", .windows = &refilled, .direct = true }, 0);
+    try std.testing.expectEqualStrings(
+        "1000\tgemini-5h=0@20000\tgemini-weekly=100@90000\n" ++
+            "1060\tgemini-5h=0@20000\tgemini-weekly=100@90000\t!obs=1000\n" ++
+            "1120\tgemini-5h=0@20000\tgemini-weekly=3@90000\t!direct\n" ++
+            "1180\tgemini-5h=0@20000\tgemini-weekly=3@90000\n",
+        try tmp.dir.readFileAlloc(io, "quota-agy.log", a, .limited(4096)),
+    );
 }
 
 test "reconcileWindow rejects expired incoming readings" {
@@ -286,7 +320,8 @@ fn matchingIncoming(prev_name: []const u8, incoming: []const Window) ?usize {
 
 /// Reconcile by name while reserving capacity for running previous windows.
 fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) Sample {
-    var live = false;
+    var live = s.direct;
+    var dropped = false;
     for (prev) |w| if (matchingIncoming(w.name, s.windows)) |j| {
         live = live or advances(reading(w), reading(s.windows[j]), s.now);
     };
@@ -295,6 +330,9 @@ fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) S
     for (prev, 0..) |w, i| {
         const incoming_index = matchingIncoming(w.name, s.windows);
         const next = reconcileLive(reading(w), if (incoming_index) |j| reading(s.windows[j]) else null, s.now, live);
+        if (next) |r| if (sameRunning(reading(w), r, s.now)) |pair| {
+            dropped = dropped or pair[1].pct < pair[0].pct;
+        };
         kept[i] = next != null;
         if (kept[i]) reserved += 1;
     }
@@ -330,6 +368,7 @@ fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) S
     }
     var result = s;
     result.windows = out[0..n];
+    result.direct = s.direct and dropped;
     for (result.windows) |w| {
         if (w.observed_at < result.now and (result.observed_at == absent or w.observed_at < result.observed_at))
             result.observed_at = w.observed_at;

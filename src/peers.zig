@@ -145,6 +145,7 @@ pub fn parse(tail: []const u8, now: i64) ?Level {
             if (observed_at > ts) return null;
             continue;
         }
+        if (std.mem.eql(u8, f, quota.direct_mark)) continue;
         const eq = std.mem.indexOfScalar(u8, f, '=') orelse return null;
         if (eq == 0) return null;
         const g = quota.groupOf(f[0..eq]);
@@ -267,6 +268,10 @@ test "parse uses the oldest carried observation for staleness" {
     const l = parse("4000\t5h=90@9000\t7d=11@99999\t!obs=1000\n", 4000).?;
     try std.testing.expectEqual(@as(i64, 90), l.pct);
     try std.testing.expect(l.stale);
+}
+
+test "parse reads past the direct mark" {
+    try std.testing.expectEqual(@as(i64, 3), parse("4000\tgemini-5h=0@9000\tgemini-weekly=3@99999\t!direct\n", 4000).?.pct);
 }
 
 test "read marks a carried binding window stale after another window advances" {
