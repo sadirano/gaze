@@ -42,7 +42,7 @@ han_core = {
   log = function(m) T.logged = m end,
   quit = function() T.quit = true end,
   dir = fs.dir, replace = fs.replace, mkdir = fs.mkdir,
-  args = { "quota" }, name = "quota-test", home = tmp, bundled = bundled,
+  args = { testroot .. "/../quota.lua" }, name = "quota-test", home = tmp, bundled = bundled,
 }
 
 -- Load the script fresh against whatever is in the log right now.

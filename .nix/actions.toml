@@ -15,6 +15,12 @@ codex-quota-watch = ":codex-quota --watch {args}"
 # once per event. Meant for a job every 30 minutes.
 codex-reset = "gaze codex-reset {args}"
 
+# Use the installed han and the script installed by panel-install.
+panel = 'start "" han.exe run --detach --name quota-all "%USERPROFILE%\.han\scripts\quota.lua" all'
+panel-one = 'pwsh -NoProfile -ExecutionPolicy Bypass -File .nix\scripts\panel-one.ps1 {args}'
+panel-install = 'pwsh -NoProfile -ExecutionPolicy Bypass -File .nix\scripts\panel-install.ps1 {args}'
+panel-test = 'pwsh -NoProfile -ExecutionPolicy Bypass -Command "han.exe test panel/test/panel_test.lua | Out-Host; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; & ./panel/test/installer_test.ps1"'
+
 # Globally runnable via ~/.nix/bin (installed by `nix --sync-bin`).
 [bin]
 # Claude Code status line and quota reports.
