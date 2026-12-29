@@ -320,9 +320,7 @@ local function chip(x, y, vendor, now)
   end
   local old = age(vendor.sample, now) > STALE
   local label = TAGS[vendor.source] .. " " .. (old and "~" or "") .. (most and ("%d%%"):format(math.floor(most + 0.5)) or "--")
-  core.text(x, y, CHIP, 16, label, old and DIM or text.color, 12, text.font, text.weight)
-  -- the colour sits under the number: coloured text is lost on the faded strip
-  if most then core.rect(x + 6, y + 17, CHIP - 12, 3, color_for(most), 1) end
+  core.text(x, y, CHIP, 18, label, old and DIM or color_for(most or 0), 12, text.font, text.weight)
 end
 
 local function vendor_row(x, y, vendor, now)
