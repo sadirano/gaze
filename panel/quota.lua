@@ -30,7 +30,9 @@
 --
 -- Claude alone gets the estimates below. Other providers' allowance windows
 -- do not imply Claude's block-to-week relationship.
--- The eye toggles the first row versus every window. The x closes the panel.
+-- Clicking the title toggles the first row versus every window; in `quota all`
+-- it minimizes the panel to a strip with each vendor's fuller window. The x,
+-- shown while the pointer is on the panel, closes it.
 -- Copy to ~/.han/scripts/quota.lua to change colors, size or thresholds.
 
 local core, text = han.core, han.theme.text
@@ -56,6 +58,8 @@ local TITLE = TITLES[SOURCE] or SOURCE
 local ALL = SOURCE == "all"
 local VENDORS = { "claude", "codex", "agy", "zai" } -- the order `quota all` shows
 local VENDOR_HEIGHT = 54
+local TAGS = { claude = "C", codex = "X", agy = "A", zai = "Z" } -- as gaze's status line
+local CHIP, STRIP_HEIGHT = 48, 26 -- the minimized strip: width per vendor, height
 local LOG_OLD = DIR .. "\\quota.log" -- a gaze from before the per-tool logs
 
 -- Keep all named windows, plus the legacy fields used by Claude's estimates.
@@ -294,12 +298,31 @@ end
 -- How long ago the reading was last confirmed, not just written.
 local function age(s, now) return now - math.min(s.obs or s.t, s.t) end
 
-local function vendor_row(x, y, vendor, now)
-  local s, short_window, weekly = vendor.sample, nil, nil
+local function vendor_windows(s)
+  local short_window, weekly
   for _, w in ipairs(s.windows) do
     if not short_window and w.name:match("5h$") then short_window = w end
     if not weekly and (w.name:match("7d$") or w.name:match("weekly$")) then weekly = w end
   end
+  return short_window, weekly
+end
+
+-- One vendor on the minimized strip: its letter and its fuller window, the one
+-- that stops work first. "~" marks an old reading, as in gaze's status line.
+local function chip(x, y, vendor, now)
+  local most
+  for _, w in pairs({ vendor_windows(vendor.sample) }) do
+    local pct = w.reset >= 0 and w.reset <= now and 0 or w.pct
+    most = math.max(most or 0, pct)
+  end
+  local old = age(vendor.sample, now) > STALE
+  local label = TAGS[vendor.source] .. " " .. (old and "~" or "") .. (most and ("%d%%"):format(math.floor(most + 0.5)) or "--")
+  core.text(x, y, CHIP, 18, label, old and "#9aa3ad" or color_for(most or 0), 12, text.font, text.weight)
+end
+
+local function vendor_row(x, y, vendor, now)
+  local s = vendor.sample
+  local short_window, weekly = vendor_windows(s)
   local name = TITLES[vendor.source]
   if age(s, now) > STALE then name = name .. " - " .. short(age(s, now)) .. " old" end
   core.text(x, y, W - 20, 16, name, text.color, 13, text.font, text.weight)
@@ -335,16 +358,25 @@ local close = { onclick = function() han.quit() end }
 
 panel.compact = panel.pos.compact == true
 
--- the eye: show the first window alone, or every window
-local eye = {}
-function eye:onclick()
-  panel.compact = not panel.compact
-  han.save(han.name .. ".pos", { x = panel.pos.x, y = panel.pos.y, compact = panel.compact })
+-- The title is the toggle: a click shows the first window alone, or every
+-- window (`quota all`: the strip, or the panel). A drag moves the panel.
+local title = {}
+function title:ondown(mx, my) panel:ondown(mx, my) end
+function title:ondrag(mx, my) panel:ondrag(mx, my) end
+function title:onup()
+  if panel.grab and not panel.grab.moved then panel.compact = not panel.compact end
+  panel:onup()
 end
-function eye:onenter() panel.eye_hover = true end
-function eye:onleave() panel.eye_hover = false end
+function title:oncancel() panel:oncancel() end
+
+-- The x shows only while the pointer is somewhere on the panel.
+for _, part in ipairs { panel, title, close } do
+  function part:onenter() self.hover = true end
+  function part:onleave() self.hover = false end
+end
 
 function panel:height()
+  if self:minimized() then return STRIP_HEIGHT end
   if ALL then return 30 + VENDOR_HEIGHT * math.max(1, #self.vendors) end
   return 30 + ROW_HEIGHT * (self.compact and 1 or #self:windows())
 end
@@ -362,19 +394,27 @@ function panel:windows()
   return self.sample and self.sample.windows or {}
 end
 
+function panel:minimized() return ALL and self.compact end
+
+-- `pos` is the full panel's corner. The strip keeps its right edge.
+function panel:width()
+  return self:minimized() and 8 + CHIP * math.max(2, #self.vendors) + 28 or W
+end
+
 -- top-left pixel: the saved spot, or the top-right corner, kept on screen
 function panel:place()
-  local x = self.pos.x or (self.sw - W - 24)
+  local w = self:width()
+  local x = (self.pos.x or (self.sw - W - 24)) + W - w
   local y = self.pos.y or 24
-  return math.max(0, math.min(x, self.sw - W)), math.max(0, math.min(y, self.sh - self:height()))
+  return math.max(0, math.min(x, self.sw - w)), math.max(0, math.min(y, self.sh - self:height()))
 end
 
 function panel:draw(sw, sh)
   self.sw, self.sh = sw, sh
   local x, y = self:place()
   local now, s = os.time(), self.sample
-  local h = self:height()
-  core.rect(x, y, W, h, self.grab and "#1c2430f2" or "#10141ae6", 8)
+  local w, h = self:width(), self:height()
+  core.rect(x, y, w, h, self.grab and "#1c2430f2" or "#10141ae6", 8)
 
   local header = TITLE .. " quota"
   if ALL and #self.vendors > 0 then
@@ -384,22 +424,22 @@ function panel:draw(sw, sh)
   elseif age(s, now) > STALE then
     header = TITLE .. " quota - sample " .. short(age(s, now)) .. " old"
   end
-  core.text(x + 8, y + 4, W - 72, 18, header, "#9aa3ad", 12, text.font, 600)
-  han.region(self, "quota.panel", x, y, W, h)
-
-  -- the eye: Windows' icon font (Segoe MDL2 Assets, Windows 10 and 11) has an
-  -- eye outline (View, U+E890) and a slashed eye (Hide, U+ED1A)
-  if not ALL then
-    local ex, ey = x + W - 54, y + 3
-    local glyph = self.compact and "\u{ED1A}" or "\u{E890}"
-    core.text(ex, ey, 22, 20, glyph, self.eye_hover and "#ffffff" or "#9aa3ad", 14, "Segoe MDL2 Assets", 400)
-    han.region(eye, "quota.eye", ex - 2, ey - 2, 26, 24)
+  if self:minimized() and #self.vendors > 0 then
+    for i, vendor in ipairs(self.vendors) do chip(x + 8 + (i - 1) * CHIP, y + 4, vendor, now) end
+  else
+    core.text(x + 28, y + 4, w - 56, 18, header, title.hover and "#ffffff" or "#9aa3ad", 12, text.font, 600)
   end
+  han.region(self, "quota.panel", x, y, w, h)
 
-  core.text(x + W - 24, y + 3, 20, 20, "\u{00d7}", self.hover and "#ffffff" or "#9aa3ad", 16, text.font, 600)
-  han.region(close, "quota.close", x + W - 26, y + 1, 24, 24)
+  -- On the strip everything but the x is title.
+  han.region(title, "quota.title", x, y, w - 28, 24, "hand")
+  if self.hover or title.hover or close.hover then
+    core.text(x + w - 24, y + 3, 20, 20, "\u{00d7}", close.hover and "#ffffff" or "#9aa3ad", 16, text.font, 600)
+  end
+  han.region(close, "quota.close", x + w - 26, y + 1, 24, 24)
 
   if ALL then
+    if self.compact then return end
     for i, vendor in ipairs(self.vendors) do
       vendor_row(x + 10, y + 26 + (i - 1) * VENDOR_HEIGHT, vendor, now)
     end
@@ -421,24 +461,27 @@ end
 
 function panel:ondown(mx, my)
   local x, y = self:place()
-  self.grab = { dx = mx - x, dy = my - y }
+  self.grab = { x = mx, y = my, dx = mx - x, dy = my - y, moved = false }
 end
 
 function panel:ondrag(mx, my)
-  if self.grab then self.pos = { x = mx - self.grab.dx, y = my - self.grab.dy } end
+  local g = self.grab
+  if not g then return end
+  -- a click is allowed to shake a little
+  if math.abs(mx - g.x) > 4 or math.abs(my - g.y) > 4 then g.moved = true end
+  if g.moved then self.pos = { x = mx - g.dx - W + self:width(), y = my - g.dy } end
 end
 
 function panel:onup()
   if not self.grab then return end
   self.grab = nil
   local x, y = self:place()
+  x = x - W + self:width()
   self.pos = { x = x, y = y }
   han.save(han.name .. ".pos", { x = x, y = y, compact = self.compact })
 end
 
 function panel:oncancel() self.grab = nil end
-function panel:onenter() self.hover = true end
-function panel:onleave() self.hover = false end
 
 -- new samples every few seconds; countdowns and pace redraw every second
 han.every(5000, function()

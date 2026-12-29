@@ -30,7 +30,7 @@ end
 han_core = {
   rect = function() end,
   text = function(x, y, w, h, s) T.texts[#T.texts + 1] = s end,
-  region = function() end,
+  region = function(id, x, y, w, h) T.regions = T.regions or {}; T.regions[id] = { x = x, y = y, w = w, h = h } end,
   screen = function() return 1920, 1080 end,
   origin = function() return 0, 0 end,
   monitors = function()
@@ -132,6 +132,45 @@ assert(drew("Codex") and drew("15%"), shown())
 assert(drew("0%") and drew("has reset") and not drew("99%"), "a passed reset is an empty window: " .. shown())
 assert(drew("33%") and drew("62%"), "agy's own window names are found: " .. shown())
 assert(drew("Antigravity - 2h 00m old"), "a carried reading is dated by !obs: " .. shown())
+-- A click on the title minimizes to one short strip with the fuller live
+-- window per vendor; a click on the strip brings the panel back.
+local function find(id) return assert(T.regions[id], "no region " .. id) end
+local function redraw()
+  T.texts, T.regions = {}, {}
+  han._render()
+end
+local function press(id, dx)
+  local r = find(id)
+  local x, y = r.x + r.w - 40, r.y + 10
+  han._event(id, "down", x, y)
+  if dx then han._event(id, "drag", x + dx, y) end
+  han._event(id, "up", x + (dx or 0), y)
+  redraw()
+end
+han.save("quota-test.pos", { x = 700, y = 40, compact = false })
+start()
+local full = find("quota.panel")
+assert(drew("Claude") and not drew("\u{00d7}"), "no x until the pointer is on the panel: " .. shown())
+for _, id in ipairs { "quota.panel", "quota.title", "quota.close" } do
+  han._event(id, "enter")
+  redraw()
+  assert(drew("\u{00d7}"), "the x shows over " .. id)
+  han._event(id, "leave")
+  redraw()
+  assert(not drew("\u{00d7}"), "and goes after leaving " .. id)
+end
+press("quota.title")
+local strip = find("quota.panel")
+assert(strip.h == 26 and strip.w < full.w and strip.x + strip.w == full.x + full.w, "a strip on the same right edge")
+assert(drew("C 51%") and drew("X 15%") and drew("A ~62%") and not drew("Claude"), shown())
+press("quota.title", -100)
+assert(find("quota.panel").x == strip.x - 100 and drew("C 51%"), "a drag moves the strip and does not open it")
+start()
+assert(drew("C 51%") and find("quota.panel").x == strip.x - 100, "both survive a restart")
+press("quota.title", 2)
+assert(drew("Claude") and find("quota.panel").x == full.x - 100, "a shaky click still opens the panel, where it now belongs")
+os.remove(tmp .. "/.han/state/quota-test.pos.lua")
+start()
 assert(not shown():find("Z AI", 1, true), "a vendor with no log is left out: " .. shown())
 write(tmp .. "/quota-zai.log", "1789925852\tzai-5h=0\tzai-7d=100@1790434800\n")
 start()
