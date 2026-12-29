@@ -263,10 +263,7 @@ fn tryRecordUsage(a: Allocator, io: Io, directory: []const u8, raw: []const u8, 
     const windows = try parse(parsed.value, now);
     // An explicit ask always lands a line, changed or not: the report reads the
     // log's age to know when to ask again.
-    quota.record(a, io, directory, .{ .source = source, .now = now, .windows = &windows, .direct = true }, 0);
-    const log_path = try std.fs.path.join(a, &.{ directory, log_name });
-    const ts = quota.lastLogTime(io, log_path) orelse return error.SampleNotRecorded;
-    if (@abs(@as(i128, now) - ts) > 310) return error.SampleNotRecorded;
+    try quota.recordAnswer(a, io, directory, .{ .source = source, .now = now, .windows = &windows });
 }
 
 /// `agy usage --json`'s stdout, or an error once `timeout_ms` has passed and
@@ -379,7 +376,8 @@ test "a SUCCESS answer records both windows; a failed one keeps them" {
     const dir = try tmpDirPath(&tmp, &path_buf, io);
 
     try tryRecordUsage(a, io, dir, sample_usage, sample_now);
-    const line = "1797000000\tgemini-5h=100@1797901775\tgemini-weekly=99@1797912619\n";
+    const line = "1797000000\tgemini-5h=100@1797901775\tgemini-weekly=99@1797912619" ++
+        "\t!answer=gemini-5h=100@1797901775\t!answer=gemini-weekly=99@1797912619\n";
     try std.testing.expectEqualStrings(line, try tmp.dir.readFileAlloc(io, log_name, a, .limited(4096)));
     const failed = try std.mem.replaceOwned(u8, a, sample_usage, "\"status\":\"SUCCESS\"", "\"status\":\"ERROR\"");
     try std.testing.expectError(error.AgyFailed, tryRecordUsage(a, io, dir, failed, sample_now + 100));
@@ -518,4 +516,32 @@ test "parseArgs validates flags and timeout" {
     try std.testing.expect((try parseArgs(&.{"--help"})) == null);
     try std.testing.expectError(error.InvalidTimeout, parseArgs(&.{ "--timeout", "0" }));
     try std.testing.expectError(error.MissingArgument, parseArgs(&.{"--agy"}));
+}
+
+test "Agy fails when a matching session row is all that landed during writer contention" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmpDirPath(&tmp, &path_buf, io);
+    const full = try std.mem.replaceOwned(u8, a, sample_usage, "0.014137533493340015", "0.10");
+    const refill = try std.mem.replaceOwned(u8, a, sample_usage, "0.014137533493340015", "0.60");
+    try tryRecordUsage(a, io, dir, full, sample_now);
+    const session = "1797000060\tgemini-weekly=40@1797912619\n";
+    {
+        const lock = try tmp.dir.createFile(io, "quota-agy.state", .{ .truncate = false, .read = true, .lock = .exclusive });
+        defer lock.close(io);
+        const log = try tmp.dir.openFile(io, log_name, .{ .mode = .read_write });
+        defer log.close(io);
+        try log.writePositionalAll(io, session, (try log.stat(io)).size);
+        try std.testing.expectError(error.SampleNotRecorded, tryRecordUsage(a, io, dir, refill, sample_now + 60));
+        const data = try tmp.dir.readFileAlloc(io, log_name, a, .limited(4096));
+        try std.testing.expect(std.mem.endsWith(u8, data, session));
+    }
+    try tryRecordUsage(a, io, dir, refill, sample_now + 60);
+    const data = try tmp.dir.readFileAlloc(io, log_name, a, .limited(4096));
+    try std.testing.expect(std.mem.endsWith(u8, data, "!answer=gemini-weekly=40@1797912619\n"));
 }

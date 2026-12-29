@@ -79,6 +79,8 @@ pub const Window = struct {
     reset: i64 = absent,
     /// The timestamp of the reading retained by reconciliation.
     observed_at: i64 = absent,
+    /// Original reset when alert replay aligns a collector answer to its window.
+    answered_reset: ?i64 = null,
 };
 
 pub const Sample = struct {
@@ -97,6 +99,8 @@ pub const Sample = struct {
     /// session's old reading: it may lower a running window by itself. After
     /// reconciling, true only when it did, which is what the log marks.
     direct: bool = false,
+    /// Raw windows answered by the collector, before reconciliation.
+    answers: []const Window = &.{},
 };
 
 /// Tab-separated so it stays greppable and parses with a split: ASCII only, one
@@ -108,25 +112,34 @@ pub const Sample = struct {
 /// either `name=pct` or `name=pct@reset` and never carries a filler value.
 /// `!obs=<unix seconds>` records the oldest carried observation when needed;
 /// `!direct` marks a drop taken on the source's own answer, so a reader
-/// replaying the rules takes it too. `!` cannot occur in a sanitized window name.
+/// replaying the rules takes it too. `!answer=name=pct@reset` carries one raw
+/// collector answer, including an unchanged level. A carried window has no
+/// such field. `!` cannot occur in a sanitized window name.
 pub fn formatLine(buf: []u8, s: Sample) ![]const u8 {
     var n: usize = (try std.fmt.bufPrint(buf, "{d}", .{s.now})).len;
-    for (s.windows, 0..) |w, i| {
-        if (i >= max_windows) break;
-        if (w.pct == absent) continue;
-        try put(buf, &n, '\t');
-        n += (try writeName(buf[n..], w.name)).len;
-        n += (try std.fmt.bufPrint(buf[n..], "={d}", .{w.pct})).len;
-        if (w.reset != absent) n += (try std.fmt.bufPrint(buf[n..], "@{d}", .{w.reset})).len;
-    }
+    try formatWindows(buf, &n, s.windows, "");
     if (s.observed_at != absent and s.observed_at < s.now) {
         try put(buf, &n, '\t');
         n += (try std.fmt.bufPrint(buf[n..], "!obs={d}", .{s.observed_at})).len;
     }
     if (s.direct) n += (try std.fmt.bufPrint(buf[n..], "\t{s}", .{direct_mark})).len;
+    try formatWindows(buf, &n, s.answers, answer_prefix);
     try put(buf, &n, '\n');
     return buf[0..n];
 }
+
+fn formatWindows(buf: []u8, n: *usize, windows: []const Window, prefix: []const u8) !void {
+    for (windows[0..@min(windows.len, max_windows)]) |w| {
+        if (w.pct == absent) continue;
+        n.* += (try std.fmt.bufPrint(buf[n.*..], "\t{s}", .{prefix})).len;
+        n.* += (try writeName(buf[n.*..], w.name)).len;
+        n.* += (try std.fmt.bufPrint(buf[n.*..], "={d}", .{w.pct})).len;
+        if (w.reset != absent) n.* += (try std.fmt.bufPrint(buf[n.*..], "@{d}", .{w.reset})).len;
+    }
+}
+
+pub const answer_prefix = "!answer=";
+pub const max_line = 64 + 2 * max_windows * (max_name_len + 32 + answer_prefix.len);
 
 /// The log field for `Sample.direct`.
 pub const direct_mark = "!direct";
@@ -237,10 +250,10 @@ test "a direct answer lowers a running window while the other sits idle" {
     record(a, io, dir, .{ .now = 1120, .source = "agy", .windows = &refilled, .direct = true }, 0);
     record(a, io, dir, .{ .now = 1180, .source = "agy", .windows = &refilled, .direct = true }, 0);
     try std.testing.expectEqualStrings(
-        "1000\tgemini-5h=0@20000\tgemini-weekly=100@90000\n" ++
+        "1000\tgemini-5h=0@20000\tgemini-weekly=100@90000\t!answer=gemini-5h=0@20000\t!answer=gemini-weekly=100@90000\n" ++
             "1060\tgemini-5h=0@20000\tgemini-weekly=100@90000\t!obs=1000\n" ++
-            "1120\tgemini-5h=0@20000\tgemini-weekly=3@90000\t!direct\n" ++
-            "1180\tgemini-5h=0@20000\tgemini-weekly=3@90000\n",
+            "1120\tgemini-5h=0@20000\tgemini-weekly=3@90000\t!direct\t!answer=gemini-5h=0@20000\t!answer=gemini-weekly=3@90000\n" ++
+            "1180\tgemini-5h=0@20000\tgemini-weekly=3@90000\t!answer=gemini-5h=0@20000\t!answer=gemini-weekly=3@90000\n",
         try tmp.dir.readFileAlloc(io, "quota-agy.log", a, .limited(4096)),
     );
 }
@@ -319,7 +332,7 @@ fn matchingIncoming(prev_name: []const u8, incoming: []const Window) ?usize {
 }
 
 /// Reconcile by name while reserving capacity for running previous windows.
-fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) Sample {
+pub fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) Sample {
     var live = s.direct;
     var dropped = false;
     for (prev) |w| if (matchingIncoming(w.name, s.windows)) |j| {
@@ -352,12 +365,13 @@ fn reconcileSample(s: Sample, prev: []const Window, out: *[max_windows]Window) S
             new_count += 1;
         }
         if (n >= max_windows) break;
-        // Reset countdown jitter can preserve the old reset while confirming
-        // the current usage. Only a missing or rejected reading keeps its age.
+        // A restatement within the source's rounding noise confirms the
+        // held level, even when reconciliation keeps the higher percentage.
+        const confirms = w.pct != absent and @abs(w.pct - next.pct) <= drop_noise_pct and
+            (w.reset == next.reset or (w.reset > s.now and @as(i128, w.reset) - next.reset >= -reset_tolerance_s));
         const carried = if (old) |p| next.pct == p.pct and next.reset == p.reset and
-            !(w.pct == next.pct and (w.reset == next.reset or sameRunning(reading(p), reading(w), s.now) != null)) else false;
-        out[n] = .{ .name = w.name, .pct = next.pct, .reset = next.reset,
-            .observed_at = if (carried) old.?.observed_at else s.now };
+            !confirms else false;
+        out[n] = .{ .name = w.name, .pct = next.pct, .reset = next.reset, .observed_at = if (carried) old.?.observed_at else s.now };
         n += 1;
     }
     for (prev, 0..) |w, i| {
@@ -387,10 +401,15 @@ fn parseState(state: ?[]const u8, out: *[max_windows]Window) ?[]const Window {
     var fields = std.mem.tokenizeScalar(u8, key, ' ');
     var n: usize = 0;
     var observed_at = ts;
+    var times: ?[]const u8 = null;
     while (fields.next()) |field| {
         if (std.mem.startsWith(u8, field, "!obs=")) {
             observed_at = std.fmt.parseInt(i64, field[5..], 10) catch return null;
             if (observed_at > ts) return null;
+            continue;
+        }
+        if (std.mem.startsWith(u8, field, "!times=")) {
+            times = field[7..];
             continue;
         }
         if (n >= max_windows) return null;
@@ -407,9 +426,16 @@ fn parseState(state: ?[]const u8, out: *[max_windows]Window) ?[]const Window {
         out[n] = .{ .name = field[0..eq], .pct = pct, .reset = reset };
         n += 1;
     }
-    // State stores one conservative timestamp; fresh incoming windows recover
-    // their own age on the next reconciliation.
     for (out[0..n]) |*w| w.observed_at = observed_at;
+    if (times) |text| {
+        var entries = std.mem.splitScalar(u8, text, ',');
+        for (out[0..n]) |*w| {
+            const entry = entries.next() orelse return null;
+            const colon = std.mem.indexOfScalar(u8, entry, ':') orelse entry.len;
+            w.observed_at = std.fmt.parseInt(i64, entry[0..colon], 10) catch return null;
+        }
+        if (entries.next() != null) return null;
+    }
     return out[0..n];
 }
 
@@ -435,6 +461,32 @@ pub fn stateKey(buf: []u8, s: Sample) ![]const u8 {
         n += (try std.fmt.bufPrint(buf[n..], "!obs={d}", .{s.observed_at})).len;
     }
     return buf[0..n];
+}
+
+fn writerKey(buf: []u8, s: Sample) ![]const u8 {
+    var n = (try stateKey(buf, s)).len;
+    const shared_time = if (s.observed_at == absent) s.now else s.observed_at;
+    for (s.windows) |w| {
+        if (w.observed_at != shared_time) break;
+    } else return buf[0..n];
+    n += (try std.fmt.bufPrint(buf[n..], " !times=", .{})).len;
+    for (s.windows, 0..) |w, i| {
+        if (i != 0) try put(buf, &n, ',');
+        n += (try std.fmt.bufPrint(buf[n..], "{d}", .{w.observed_at})).len;
+    }
+    return buf[0..n];
+}
+
+fn newlyConfirmed(old: []const Window, new: []const Window, now: i64, state: ?[]const u8) bool {
+    const content = state orelse return false;
+    const tab = std.mem.indexOfScalar(u8, content, '\t') orelse return false;
+    const ts = std.fmt.parseInt(i64, content[0..tab], 10) catch return false;
+    for (old) |w| {
+        if (w.observed_at >= ts) continue;
+        const i = matchingIncoming(w.name, new) orelse continue;
+        if (new[i].observed_at == now) return true;
+    }
+    return false;
 }
 
 /// A name reduced to `[A-Za-z0-9._-]` and cut to `max_name_len`. Anything else
@@ -492,6 +544,8 @@ pub fn shouldWrite(state: ?[]const u8, now: i64, key: []const u8, min_interval_s
     // A moved percentage or reset is the event worth recording, in any window,
     // so never suppress it. A window appearing or disappearing moves the key too.
     if (!sameKey(std.mem.trim(u8, content[tab + 1 ..], " \t\r\n"), key)) return true;
+    // A confirmation ends an unconfirmed episode as soon as it arrives.
+    if (std.mem.indexOf(u8, content, " !obs=") != null and std.mem.indexOf(u8, key, " !obs=") == null) return true;
 
     const age = std.math.sub(i64, now, ts) catch return true;
     // A negative age means the clock moved backwards. Write, so the log resyncs
@@ -504,8 +558,8 @@ pub fn shouldWrite(state: ?[]const u8, now: i64, key: []const u8, min_interval_s
 /// resets equal to within `reset_tolerance_s`. A reset present in one key and
 /// absent from the other is a difference.
 fn sameKey(old: []const u8, new: []const u8) bool {
-    var a = std.mem.splitScalar(u8, if (std.mem.indexOf(u8, old, " !obs=")) |i| old[0..i] else old, ' ');
-    var b = std.mem.splitScalar(u8, if (std.mem.indexOf(u8, new, " !obs=")) |i| new[0..i] else new, ' ');
+    var a = std.mem.splitScalar(u8, if (std.mem.indexOf(u8, old, " !")) |i| old[0..i] else old, ' ');
+    var b = std.mem.splitScalar(u8, if (std.mem.indexOf(u8, new, " !")) |i| new[0..i] else new, ' ');
     while (true) {
         const x = a.next();
         const y = b.next();
@@ -525,75 +579,92 @@ fn sameKey(old: []const u8, new: []const u8) bool {
 
 /// Append `s` to `<dir>/quota-<source>.log` unless the dedupe rule says otherwise.
 ///
-/// Silent on every failure, including a missing directory that cannot be
-/// created. Nothing here is allowed to reach the caller.
-pub fn record(
-    arena: std.mem.Allocator,
-    io: Io,
-    dir: []const u8,
-    s: Sample,
-    min_interval_s: i64,
-) void {
-    var key_buf: [max_windows * (max_name_len + 32)]u8 = undefined;
+/// Renders never wait and discard write failures.
+pub fn record(arena: std.mem.Allocator, io: Io, dir: []const u8, s: Sample, min_interval_s: i64) void {
+    _ = recordSample(arena, io, dir, s, min_interval_s, false) catch false;
+}
+
+/// The collector succeeds only if this call appended its own answer.
+pub fn recordAnswer(arena: std.mem.Allocator, io: Io, dir: []const u8, sample: Sample) !void {
+    var s = sample;
+    s.direct = true;
+    if (!(recordSample(arena, io, dir, s, 0, true) catch false)) return error.SampleNotRecorded;
+}
+
+fn recordSample(arena: std.mem.Allocator, io: Io, dir: []const u8, s: Sample, min_interval_s: i64, wait: bool) !bool {
+    var key_buf: [max_windows * (max_name_len + 80)]u8 = undefined;
 
     var src_buf: [max_name_len]u8 = undefined;
-    const src = writeName(&src_buf, s.source) catch return;
+    const src = writeName(&src_buf, s.source) catch return false;
 
-    const log_path = std.fmt.allocPrint(arena, "{s}{c}quota-{s}.log", .{ dir, std.fs.path.sep, src }) catch return;
-    const state_path = std.fmt.allocPrint(arena, "{s}{c}quota-{s}.state", .{ dir, std.fs.path.sep, src }) catch return;
+    const log_path = std.fmt.allocPrint(arena, "{s}{c}quota-{s}.log", .{ dir, std.fs.path.sep, src }) catch return false;
+    const state_path = std.fmt.allocPrint(arena, "{s}{c}quota-{s}.state", .{ dir, std.fs.path.sep, src }) catch return false;
 
     const state = Io.Dir.cwd().readFileAlloc(io, state_path, arena, .limited(1024)) catch null;
     var pre_prev: [max_windows]Window = undefined;
     var pre_windows: [max_windows]Window = undefined;
     const pre = reconcileState(s, state, &pre_prev, &pre_windows);
-    const key = stateKey(&key_buf, pre) catch return;
+    const key = stateKey(&key_buf, pre) catch return false;
     // Nothing to record when reconciliation leaves no usable window.
-    if (key.len == 0) return;
-    if (!shouldWrite(state, s.now, key, min_interval_s)) return;
+    if (key.len == 0 and !s.direct) return false;
+    if (!s.direct and !shouldWrite(state, s.now, key, min_interval_s) and
+        !newlyConfirmed(parseState(state, &pre_prev) orelse &.{}, pre.windows, s.now, state)) return false;
 
     // Only now is the directory worth creating - the common path touches nothing.
     Io.Dir.cwd().createDirPath(io, dir) catch {};
 
     // The state file doubles as the lock. Several renders (and a collector) can
     // decide to write at the same moment; holding it across the re-check, the
-    // append and the state update means one of them writes and the others see
-    // its state and stand down, instead of two positioned writes landing on the
-    // same offset. Never wait for it: whoever holds it is writing a sample now.
-    const lock = Io.Dir.cwd().createFile(io, state_path, .{
+    // append and state update serializes positioned writes. Only the collector
+    // retries: at most 25 ms of contention sleeps.
+    const cwd = Io.Dir.cwd();
+    const options: Io.Dir.CreateFileOptions = .{
         .truncate = false,
         .read = true,
         .lock = .exclusive,
         .lock_nonblocking = true,
-    }) catch return;
+    };
+    var retries: usize = if (wait) 5 else 0;
+    const lock = while (true) {
+        break cwd.createFile(io, state_path, options) catch |err| {
+            if (err != error.WouldBlock or retries == 0) return err;
+            retries -= 1;
+            try io.sleep(.fromMilliseconds(5), .awake);
+            continue;
+        };
+    };
     defer lock.close(io);
     var held_buf: [key_buf.len + 32]u8 = undefined;
-    const held_n = lock.readPositionalAll(io, &held_buf, 0) catch return;
+    const held_n = lock.readPositionalAll(io, &held_buf, 0) catch return false;
     // An empty state file is one this call just created: no state.
     const held: ?[]const u8 = if (held_n == 0) null else held_buf[0..held_n];
     var held_prev: [max_windows]Window = undefined;
     var held_windows: [max_windows]Window = undefined;
-    const reconciled = reconcileState(s, held, &held_prev, &held_windows);
-    const held_key = stateKey(&key_buf, reconciled) catch return;
-    if (held_key.len == 0) return;
-    if (!shouldWrite(held, s.now, held_key, min_interval_s)) return;
+    var reconciled = reconcileState(s, held, &held_prev, &held_windows);
+    if (s.direct) reconciled.answers = s.windows;
+    if (reconciled.windows.len == 0 and reconciled.answers.len == 0) return false;
+    const held_key = writerKey(&key_buf, reconciled) catch return false;
+    if (!s.direct and !shouldWrite(held, s.now, held_key, min_interval_s) and
+        !newlyConfirmed(parseState(held, &held_prev) orelse &.{}, reconciled.windows, s.now, held)) return false;
     if (s.only_if_newer) {
-        if (lastLogTime(io, log_path)) |last| if (s.now <= last) return;
+        if (lastLogTime(io, log_path)) |last| if (s.now <= last) return false;
     }
 
     // No state means this is the first line this source has ever written, which
     // is the one moment a pre-source log can still be sitting there unnamed.
     if (held == null) retireUnsourcedLog(arena, io, dir);
 
-    var line_buf: [512]u8 = undefined;
-    const line = formatLine(&line_buf, reconciled) catch return;
-    append(io, log_path, line) catch return;
+    var line_buf: [max_line]u8 = undefined;
+    const line = formatLine(&line_buf, reconciled) catch return false;
+    append(io, log_path, line) catch return false;
 
     // State last: if this fails the next render simply re-samples, which is a
     // duplicate line rather than a lost one.
     var state_buf: [key_buf.len + 32]u8 = undefined;
-    const state_line = std.fmt.bufPrint(&state_buf, "{d}\t{s}", .{ s.now, held_key }) catch return;
-    lock.writePositionalAll(io, state_line, 0) catch return;
+    const state_line = std.fmt.bufPrint(&state_buf, "{d}\t{s}", .{ s.now, held_key }) catch return false;
+    lock.writePositionalAll(io, state_line, 0) catch return true;
     lock.setLength(io, state_line.len) catch {};
+    return true;
 }
 
 /// What a status line should show for `s`: its windows reconciled against the
@@ -615,7 +686,7 @@ pub fn lastLogTime(io: Io, path: []const u8) ?i64 {
     const file = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer file.close(io);
     const size = (file.stat(io) catch return null).size;
-    var buf: [512]u8 = undefined;
+    var buf: [max_line]u8 = undefined;
     const want = @min(size, buf.len);
     const n = file.readPositionalAll(io, buf[0..@intCast(want)], size - want) catch return null;
     return lineTime(buf[0..n]);
@@ -846,8 +917,7 @@ test "reconcileSample carries an old observation into log and state" {
     var prev_buf: [max_windows]Window = undefined;
     var out: [max_windows]Window = undefined;
     const incoming = [_]Window{.{ .name = "7d", .pct = 11, .reset = 99999 }};
-    const s = reconcileState(.{ .now = 4000, .source = "claude", .windows = &incoming },
-        "1000\t5h=90@9000 7d=10@99999", &prev_buf, &out);
+    const s = reconcileState(.{ .now = 4000, .source = "claude", .windows = &incoming }, "1000\t5h=90@9000 7d=10@99999", &prev_buf, &out);
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings("4000\t7d=11@99999\t5h=90@9000\t!obs=1000\n", try formatLine(&buf, s));
     try std.testing.expectEqualStrings("7d=11@99999 5h=90@9000 !obs=1000", try stateKey(&buf, s));
@@ -973,7 +1043,7 @@ test "record keeps each window's highest same-window usage" {
     record(a, io, dir, .{ .now = 1000, .source = "claude", .windows = &first }, 300);
     record(a, io, dir, .{ .now = 1010, .source = "claude", .windows = &mixed }, 300);
     const log = try tmp.dir.readFileAlloc(io, "quota-claude.log", a, .limited(4096));
-    try std.testing.expectEqualStrings("1000\t5h=60@2000\t7d=35@9000\n1010\t5h=61@2000\t7d=35@9000\t!obs=1000\n", log);
+    try std.testing.expectEqualStrings("1000\t5h=60@2000\t7d=35@9000\n1010\t5h=61@2000\t7d=35@9000\n", log);
 }
 
 test "record suppresses Agy idle reset jitter and stale session usage" {
@@ -997,7 +1067,7 @@ test "record suppresses Agy idle reset jitter and stale session usage" {
     try std.testing.expectEqualStrings(
         "1791529436\t3p-5h=0@1791540040\tgemini-5h=78@1791537062\n" ++
             "1791529437\t3p-5h=0@1791540040\tgemini-5h=81@1791537062\n" ++
-            "1791529439\t3p-5h=0@1791540040\tgemini-5h=82@1791537062\t!obs=1791529437\n",
+            "1791529439\t3p-5h=0@1791540040\tgemini-5h=82@1791537062\n",
         log,
     );
 }
@@ -1016,7 +1086,7 @@ test "record writes heartbeat for an unchanged reconciled reading" {
     record(a, io, dir, .{ .now = 1000, .source = "claude", .windows = &first }, 300);
     record(a, io, dir, .{ .now = 1300, .source = "claude", .windows = &stale }, 300);
     const log = try tmp.dir.readFileAlloc(io, "quota-claude.log", a, .limited(4096));
-    try std.testing.expectEqualStrings("1000\t5h=35@2000\n1300\t5h=35@2000\t!obs=1000\n", log);
+    try std.testing.expectEqualStrings("1000\t5h=35@2000\n1300\t5h=35@2000\n", log);
 }
 
 test "record never restores a reading past its reset" {
@@ -1046,12 +1116,12 @@ test "held state wins a writer race and preserves its newer percentage" {
     var key_buf: [128]u8 = undefined;
     const pre = reconcileState(s, "700\t7d=34@2000", &prev_buf, &out);
     try std.testing.expect(shouldWrite("700\t7d=34@2000", s.now, try stateKey(&key_buf, pre), 300));
-    const held = reconcileState(s, "705\t7d=36@2000", &prev_buf, &out);
+    const held = reconcileState(s, "705\t7d=41@2000", &prev_buf, &out);
     const key = try stateKey(&key_buf, held);
-    try std.testing.expectEqualStrings("7d=36@2000 !obs=705", key);
+    try std.testing.expectEqualStrings("7d=41@2000 !obs=705", key);
     var line_buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("1010\t7d=36@2000\t!obs=705\n", try formatLine(&line_buf, held));
-    try std.testing.expect(shouldWrite("705\t7d=36@2000", s.now, key, 300));
+    try std.testing.expectEqualStrings("1010\t7d=41@2000\t!obs=705\n", try formatLine(&line_buf, held));
+    try std.testing.expect(shouldWrite("705\t7d=41@2000", s.now, key, 300));
 }
 
 test "reconcileSample reserves capacity for running previous windows" {

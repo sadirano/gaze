@@ -124,7 +124,7 @@ pub fn refreshUsing(a: Allocator, io: Io, env: *const std.process.Environ.Map, o
     const directory = opts.directory orelse try quota.stateDir(a, env);
     if (opts.input) |path| {
         const raw = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
-        return tryRecordResponse(a, io, directory, raw, cache.nowSeconds(io), 0);
+        return tryRecordResponse(a, io, directory, raw, cache.nowSeconds(io));
     }
     if (opts.min_attempt_age_s) |min_age| {
         if (attemptAge(a, io, directory, cache.nowSeconds(io))) |age| {
@@ -134,7 +134,7 @@ pub fn refreshUsing(a: Allocator, io: Io, env: *const std.process.Environ.Map, o
     const key = resolveKey(a, io, env) orelse return error.NoKey;
     stampAttempt(a, io, directory);
     const raw = try fetcher(a, io, key, opts.timeout_ms);
-    return tryRecordResponse(a, io, directory, raw, cache.nowSeconds(io), 300);
+    return tryRecordResponse(a, io, directory, raw, cache.nowSeconds(io));
 }
 
 /// The empty file's mtime is the last fetch try, successful or not: a failed
@@ -246,7 +246,7 @@ pub fn parse(a: Allocator, root: Value) !Reading {
 /// Parse `raw` and record it. A response that is unparseable, carries a code
 /// other than 200, says success=false, or holds no known window records
 /// nothing at all - the last good sample in the log stays in place.
-fn tryRecordResponse(a: Allocator, io: Io, directory: []const u8, raw: []const u8, now: i64, min_interval_s: i64) !void {
+fn tryRecordResponse(a: Allocator, io: Io, directory: []const u8, raw: []const u8, now: i64) !void {
     if (raw.len == 0) return error.BadPayload;
     const json = if (std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
     const parsed = std.json.parseFromSlice(Value, a, json, .{}) catch return error.BadPayload;
@@ -265,10 +265,7 @@ fn tryRecordResponse(a: Allocator, io: Io, directory: []const u8, raw: []const u
         n += 1;
     };
     if (n == 0) return error.NoQuotaWindows;
-    quota.record(a, io, directory, .{ .source = source, .now = now, .windows = wins[0..n] }, min_interval_s);
-    const log_path = try std.fs.path.join(a, &.{ directory, log_name });
-    const ts = quota.lastLogTime(io, log_path) orelse return error.SampleNotRecorded;
-    if (@abs(@as(i128, now) - ts) > 310) return error.SampleNotRecorded;
+    try quota.recordAnswer(a, io, directory, .{ .source = source, .now = now, .windows = wins[0..n] });
     // Only now, with the sample verified on disk, does the level move: a
     // rejected response must not repaint the plan over a good older sample.
     writeLevel(a, io, directory, reading.level);
@@ -471,7 +468,7 @@ fn doGet(a: Allocator, io: Io, key: []const u8) !Reply {
     // The header outlives the call: the options only borrow it.
     const auth = [_]std.http.Header{.{ .name = "Authorization", .value = key }};
     const res = try client.fetch(fetchOptions(&out.writer, uri, &auth));
-    return .{ .status = @intFromEnum(res.status), .body = out.written() };
+    return .{ .status = @backingInt(res.status), .body = out.written() };
 }
 
 /// The fetch's options, split out as a pure builder so a test can pin the
@@ -568,9 +565,10 @@ test "an idle window with no nextResetTime records pct 0 and no reset" {
     const io = std.testing.io;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = try tmpDirPath(&tmp, &path_buf, io);
-    try tryRecordResponse(a, io, dir, idle, 1000, 0);
+    try tryRecordResponse(a, io, dir, idle, 1000);
     const log = try tmp.dir.readFileAlloc(io, log_name, a, .limited(4096));
-    try std.testing.expectEqualStrings("1000\t" ++ win_5h ++ "=0\t" ++ win_7d ++ "=0@1795688627\n", log);
+    try std.testing.expectEqualStrings("1000\t" ++ win_5h ++ "=0\t" ++ win_7d ++ "=0@1795688627" ++
+        "\t!answer=" ++ win_5h ++ "=0\t!answer=" ++ win_7d ++ "=0@1795688627\n", log);
 }
 
 test "a failed payload records nothing" {
@@ -583,13 +581,13 @@ test "a failed payload records nothing" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = try tmpDirPath(&tmp, &path_buf, io);
 
-    try std.testing.expectError(error.ApiFailed, tryRecordResponse(a, io, dir, "{\"code\":500,\"msg\":\"boom\",\"data\":{\"limits\":[]},\"success\":false}", 1000, 0));
-    try std.testing.expectError(error.ApiFailed, tryRecordResponse(a, io, dir, "{\"code\":200,\"data\":{\"limits\":[]},\"success\":false}", 1000, 0));
-    try std.testing.expectError(error.BadPayload, tryRecordResponse(a, io, dir, "not json at all", 1000, 0));
-    try std.testing.expectError(error.BadPayload, tryRecordResponse(a, io, dir, "", 1000, 0));
+    try std.testing.expectError(error.ApiFailed, tryRecordResponse(a, io, dir, "{\"code\":500,\"msg\":\"boom\",\"data\":{\"limits\":[]},\"success\":false}", 1000));
+    try std.testing.expectError(error.ApiFailed, tryRecordResponse(a, io, dir, "{\"code\":200,\"data\":{\"limits\":[]},\"success\":false}", 1000));
+    try std.testing.expectError(error.BadPayload, tryRecordResponse(a, io, dir, "not json at all", 1000));
+    try std.testing.expectError(error.BadPayload, tryRecordResponse(a, io, dir, "", 1000));
     // Nothing in the response is known: not an error per entry, but nothing to
     // record either.
-    try std.testing.expectError(error.NoQuotaWindows, tryRecordResponse(a, io, dir, "{\"code\":200,\"data\":{\"limits\":[]},\"success\":true}", 1000, 0));
+    try std.testing.expectError(error.NoQuotaWindows, tryRecordResponse(a, io, dir, "{\"code\":200,\"data\":{\"limits\":[]},\"success\":true}", 1000));
     try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, log_name, .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, level_name, .{}));
 }
@@ -604,14 +602,16 @@ test "tryRecordResponse records the sample and the plan level" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = try tmpDirPath(&tmp, &path_buf, io);
 
-    try tryRecordResponse(a, io, dir, sample_response, 1000, 0);
+    try tryRecordResponse(a, io, dir, sample_response, 1000);
     const log = try tmp.dir.readFileAlloc(io, log_name, a, .limited(4096));
-    try std.testing.expectEqualStrings("1000\t" ++ win_5h ++ "=0@1795342550\t" ++ win_7d ++ "=0@1795688627\n", log);
+    try std.testing.expectEqualStrings("1000\t" ++ win_5h ++ "=0@1795342550\t" ++ win_7d ++ "=0@1795688627" ++
+        "\t!answer=" ++ win_5h ++ "=0@1795342550\t!answer=" ++ win_7d ++ "=0@1795688627\n", log);
     try std.testing.expectEqualStrings("lite", try tmp.dir.readFileAlloc(io, level_name, a, .limited(64)));
 
     // A failed response after a good one leaves the good sample in place.
-    try std.testing.expectError(error.ApiFailed, tryRecordResponse(a, io, dir, "{\"code\":500,\"success\":false}", 1100, 0));
-    try std.testing.expectEqualStrings("1000\t" ++ win_5h ++ "=0@1795342550\t" ++ win_7d ++ "=0@1795688627\n", try tmp.dir.readFileAlloc(io, log_name, a, .limited(4096)));
+    try std.testing.expectError(error.ApiFailed, tryRecordResponse(a, io, dir, "{\"code\":500,\"success\":false}", 1100));
+    try std.testing.expectEqualStrings("1000\t" ++ win_5h ++ "=0@1795342550\t" ++ win_7d ++ "=0@1795688627" ++
+        "\t!answer=" ++ win_5h ++ "=0@1795342550\t!answer=" ++ win_7d ++ "=0@1795688627\n", try tmp.dir.readFileAlloc(io, log_name, a, .limited(4096)));
 }
 
 test "the level file moves only after the record lands, and atomically" {
@@ -630,19 +630,18 @@ test "the level file moves only after the record lands, and atomically" {
         \\"level":"pro"},"success":true}
     ;
 
-    // A good lite sample lands first; then a pro sample whose record cannot
-    // land (the state lock is held, so nothing is appended and the timestamp
-    // check fails) must not repaint the level.
-    try tryRecordResponse(a, io, dir, sample_response, 1000, 0);
+    // A good lite sample lands first. A pro sample blocked by the writer lock
+    // must fail and leave the plan level in place.
+    try tryRecordResponse(a, io, dir, sample_response, 1000);
     const lock = try tmp.dir.createFile(io, "quota-zai.state", .{ .truncate = false, .read = true, .lock = .exclusive });
-    try std.testing.expectError(error.SampleNotRecorded, tryRecordResponse(a, io, dir, pro, 5000, 0));
+    try std.testing.expectError(error.SampleNotRecorded, tryRecordResponse(a, io, dir, pro, 1060));
     try std.testing.expectEqualStrings("lite", readLevel(a, io, dir));
     // The atomic replace never leaves its temp behind.
     try expectNoTmp(io, tmp.dir);
     lock.close(io);
 
     // Once the record lands, the level moves and no temp remains either.
-    try tryRecordResponse(a, io, dir, pro, 6000, 0);
+    try tryRecordResponse(a, io, dir, pro, 6000);
     try std.testing.expectEqualStrings("pro", readLevel(a, io, dir));
     try expectNoTmp(io, tmp.dir);
 }

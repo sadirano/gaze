@@ -142,31 +142,34 @@ pub fn parseLine(line: []const u8) ?Row {
     var item: ?[]const u8 = first;
     while (item) |field| : (item = parts.next()) {
         if (std.mem.eql(u8, field, quota.direct_mark)) row.direct = true;
-        const eq = std.mem.indexOfScalar(u8, field, '=') orelse continue;
-        const value = field[eq + 1 ..];
-        // The log format says "no reset known" by omitting the `@reset` half.
-        // Only Z AI's names may do that (its endpoint drops `nextResetTime`
-        // while a window sits idle): for every other source a resetless field
-        // is malformed and rejected, as it was before the zai windows existed.
-        const reset_optional = std.mem.startsWith(u8, field[0..eq], "zai-");
-        const at = std.mem.indexOfScalar(u8, value, '@');
-        const pct_raw = if (at) |i| value[0..i] else value;
-        if (!digits(pct_raw)) continue;
-        const pct = std.fmt.parseInt(i64, pct_raw, 10) catch continue;
-        if (pct < 0 or pct > 100) continue;
-        const reset: i64 = if (at) |i| r: {
-            const reset_raw = value[i + 1 ..];
-            if (!digits(reset_raw)) continue;
-            break :r std.fmt.parseInt(i64, reset_raw, 10) catch continue;
-        } else if (reset_optional) quota.absent else continue;
+        const window = parseWindow(field, false) orelse continue;
         for (names, 0..) |name, i| {
-            if (std.mem.eql(u8, field[0..eq], name)) {
-                row.fields[i] = .{ .pct = pct, .reset = reset };
+            if (std.mem.eql(u8, window.name, name)) {
+                row.fields[i] = .{ .pct = window.pct, .reset = window.reset };
                 row.present[i] = true;
             }
         }
     }
     return row;
+}
+
+fn parseWindow(field: []const u8, allow_resetless: bool) ?quota.Window {
+    const eq = std.mem.indexOfScalar(u8, field, '=') orelse return null;
+    const name = field[0..eq];
+    const value = field[eq + 1 ..];
+    const at = std.mem.indexOfScalar(u8, value, '@');
+    const pct_raw = value[0 .. at orelse value.len];
+    if (!digits(pct_raw)) return null;
+    const pct = std.fmt.parseInt(i64, pct_raw, 10) catch return null;
+    if (pct > 100) return null;
+    // Reconciled readers accept resetless levels only for Z AI. Raw answers
+    // also preserve a missing reset when another collector reports one.
+    const reset: i64 = if (at) |i| r: {
+        const raw = value[i + 1 ..];
+        if (!digits(raw)) return null;
+        break :r std.fmt.parseInt(i64, raw, 10) catch return null;
+    } else if (allow_resetless or std.mem.startsWith(u8, name, "zai-")) quota.absent else return null;
+    return .{ .name = name, .pct = pct, .reset = reset };
 }
 
 fn parseLog(a: Allocator, raw: []const u8) ![]Row {
@@ -205,6 +208,35 @@ pub fn readLogTail(a: Allocator, io: Io, base: []const u8, tool: []const u8, max
         previous = row.fields;
     }
     return rows;
+}
+
+/// Parse a replayable row without the report's fixed list of bucket names.
+pub fn parseNamedLine(line: []const u8, tool: []const u8, answers_only: bool, windows: *[quota.max_windows]quota.Window) ?quota.Sample {
+    var parts = std.mem.tokenizeAny(u8, line, " \t\r\x0b\x0c");
+    const stamp = parts.next() orelse return null;
+    if (!digits(stamp)) return null;
+    const ts = std.fmt.parseInt(i64, stamp, 10) catch return null;
+    var row: quota.Sample = .{ .now = ts, .source = tool, .windows = &.{} };
+    var count: usize = 0;
+    while (parts.next()) |field| {
+        if (!answers_only and std.mem.eql(u8, field, quota.direct_mark)) row.direct = true;
+        if (!answers_only and std.mem.startsWith(u8, field, "!obs=")) {
+            const raw = field[5..];
+            if (!digits(raw)) return null;
+            row.observed_at = std.fmt.parseInt(i64, raw, 10) catch return null;
+            if (row.observed_at > ts) return null;
+        }
+        if (count >= windows.len) continue;
+        const value = if (answers_only) (std.mem.cutPrefix(u8, field, quota.answer_prefix) orelse continue) else field;
+        const w = parseWindow(value, answers_only) orelse continue;
+        var safe: [quota.max_name_len]u8 = undefined;
+        if (!std.mem.eql(u8, w.name, quota.writeName(&safe, w.name) catch continue)) continue;
+        windows[count] = w;
+        count += 1;
+    }
+    if (count == 0 and !answers_only) return null;
+    row.windows = windows[0..count];
+    return row;
 }
 
 // Python round() uses ties to even. Reset stamps are grouped in 120-second bins.
@@ -504,8 +536,8 @@ pub fn localOffset() i64 {
     GetSystemTime(&utc);
     return wallSeconds(local) - wallSeconds(utc);
 }
-fn fmtAt(a: Allocator, ts: i64, offset: i64) ![]const u8 {
-    const t = ts + offset;
+pub fn fmtAt(a: Allocator, ts: i64, offset: i64) ![]const u8 {
+    const t = @as(i128, ts) + offset;
     const days = @divFloor(t, 86400);
     const sec = @mod(t, 86400);
     const weekday = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
