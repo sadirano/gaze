@@ -32,7 +32,8 @@
 -- do not imply Claude's block-to-week relationship.
 -- Clicking the title toggles the first row versus every window; in `quota all`
 -- it minimizes the panel to a strip with each vendor's fuller window. The x,
--- shown while the pointer is on the panel, closes it.
+-- shown while the pointer is on the panel, closes it. The background fades
+-- while the pointer is elsewhere.
 -- Copy to ~/.han/scripts/quota.lua to change colors, size or thresholds.
 
 local core, text = han.core, han.theme.text
@@ -41,6 +42,8 @@ local W = 340
 local ROW_HEIGHT = 72
 local WARN, ALERT = 50, 80  -- % where a bar turns amber / red (50 = don't start a fleet)
 local COLORS = { ok = "#2e9e4f", warn = "#d99a1e", alert = "#c23b3b" }
+local IDLE, HOVER = "#10141a99", "#10141aff" -- the background: 60% until the pointer is on it
+local DIM = "#dfe3e8"       -- quiet text, still readable with a white page behind IDLE
 local STALE = 15 * 60       -- seconds: an older sample is marked in the header
 local HISTORY_BYTES = 64 * 1024
 local LOOKBACK_5H = 60 * 60 -- burn rate from the last hour of this window's samples
@@ -175,13 +178,13 @@ end
 -- Underuse is what this says out loud; spending it all is the good outcome.
 local function blocks_line(b)
   local need, left = math.ceil(b.needed - 0.001), math.floor(b.left)
-  if need <= 0 then return "the weekly allowance is spent", "#9aa3ad" end
+  if need <= 0 then return "the weekly allowance is spent", DIM end
   if b.state == "short" then
     return ("need %d of %d blocks - %d%% goes unused"):format(need, left, math.floor(100 - b.reach + 0.5)), "#ff8a80"
   elseif b.state == "tight" then
     return ("need %d of %d blocks - little slack"):format(need, left), COLORS.warn
   end
-  return ("need %d of %d blocks"):format(need, left), "#9aa3ad"
+  return ("need %d of %d blocks"):format(need, left), DIM
 end
 
 local function duration(s)
@@ -253,14 +256,14 @@ local function row(x, y, label, pct, resets, now, opts)
   else
     note = "resets in " .. duration(resets - now)
   end
-  core.text(bx, y + 16, bw, 16, note, "#c8ccd2", 12, text.font, 400)
+  core.text(bx, y + 16, bw, 16, note, DIM, 12, text.font, 400)
 
   if not known then return end
   local line, color
   if b then
     line, color = blocks_line(b)
   elseif p then
-    color = "#9aa3ad"
+    color = DIM
     if p.measuring then
       line = "measuring pace..."
     elseif p.rate <= 0 then
@@ -279,7 +282,7 @@ end
 -- the time to its reset. A passed reset means the window is empty again.
 local function cell(x, y, label, window, now)
   local bx, bw = x + 24, 88
-  core.text(x, y, 24, 16, label, "#9aa3ad", 12, text.font, 600)
+  core.text(x, y, 24, 16, label, DIM, 12, text.font, 600)
   core.rect(bx, y + 3, bw, 10, "#ffffff1f", 3)
   if not window then
     core.text(bx + bw + 4, y, 40, 16, "--", text.color, 12, text.font, text.weight)
@@ -292,7 +295,7 @@ local function cell(x, y, label, window, now)
   core.text(bx + bw + 4, y, 40, 16, ("%d%%"):format(math.floor(pct + 0.5)), text.color, 12, text.font, text.weight)
   local note = passed and "has reset" or window.reset >= 0 and "resets in " .. short(window.reset - now)
     or "no reset time"
-  core.text(bx, y + 15, 134, 16, note, "#c8ccd2", 11, text.font, 400)
+  core.text(bx, y + 15, 134, 16, note, DIM, 11, text.font, 400)
 end
 
 -- How long ago the reading was last confirmed, not just written.
@@ -317,7 +320,9 @@ local function chip(x, y, vendor, now)
   end
   local old = age(vendor.sample, now) > STALE
   local label = TAGS[vendor.source] .. " " .. (old and "~" or "") .. (most and ("%d%%"):format(math.floor(most + 0.5)) or "--")
-  core.text(x, y, CHIP, 18, label, old and "#9aa3ad" or color_for(most or 0), 12, text.font, text.weight)
+  core.text(x, y, CHIP, 16, label, old and DIM or text.color, 12, text.font, text.weight)
+  -- the colour sits under the number: coloured text is lost on the faded strip
+  if most then core.rect(x + 6, y + 17, CHIP - 12, 3, color_for(most), 1) end
 end
 
 local function vendor_row(x, y, vendor, now)
@@ -414,7 +419,8 @@ function panel:draw(sw, sh)
   local x, y = self:place()
   local now, s = os.time(), self.sample
   local w, h = self:width(), self:height()
-  core.rect(x, y, w, h, self.grab and "#1c2430f2" or "#10141ae6", 8)
+  local hovered = self.hover or title.hover or close.hover
+  core.rect(x, y, w, h, self.grab and "#1c2430ff" or hovered and HOVER or IDLE, 8)
 
   local header = TITLE .. " quota"
   if ALL and #self.vendors > 0 then
@@ -427,14 +433,14 @@ function panel:draw(sw, sh)
   if self:minimized() and #self.vendors > 0 then
     for i, vendor in ipairs(self.vendors) do chip(x + 8 + (i - 1) * CHIP, y + 4, vendor, now) end
   else
-    core.text(x + 28, y + 4, w - 56, 18, header, title.hover and "#ffffff" or "#9aa3ad", 12, text.font, 600)
+    core.text(x + 28, y + 4, w - 56, 18, header, title.hover and "#ffffff" or DIM, 12, text.font, 600)
   end
   han.region(self, "quota.panel", x, y, w, h)
 
   -- On the strip everything but the x is title.
   han.region(title, "quota.title", x, y, w - 28, 24, "hand")
-  if self.hover or title.hover or close.hover then
-    core.text(x + w - 24, y + 3, 20, 20, "\u{00d7}", close.hover and "#ffffff" or "#9aa3ad", 16, text.font, 600)
+  if hovered then
+    core.text(x + w - 24, y + 3, 20, 20, "\u{00d7}", close.hover and "#ffffff" or DIM, 16, text.font, 600)
   end
   han.region(close, "quota.close", x + w - 26, y + 1, 24, 24)
 

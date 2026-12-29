@@ -28,7 +28,7 @@ os.getenv = function(k)
 end
 
 han_core = {
-  rect = function() end,
+  rect = function(x, y, w, h, color) T.rects = T.rects or {}; T.rects[#T.rects + 1] = color end,
   text = function(x, y, w, h, s) T.texts[#T.texts + 1] = s end,
   region = function(id, x, y, w, h) T.regions = T.regions or {}; T.regions[id] = { x = x, y = y, w = w, h = h } end,
   screen = function() return 1920, 1080 end,
@@ -136,7 +136,7 @@ assert(drew("Antigravity - 2h 00m old"), "a carried reading is dated by !obs: " 
 -- window per vendor; a click on the strip brings the panel back.
 local function find(id) return assert(T.regions[id], "no region " .. id) end
 local function redraw()
-  T.texts, T.regions = {}, {}
+  T.texts, T.regions, T.rects = {}, {}, {}
   han._render()
 end
 local function press(id, dx)
@@ -155,9 +155,11 @@ for _, id in ipairs { "quota.panel", "quota.title", "quota.close" } do
   han._event(id, "enter")
   redraw()
   assert(drew("\u{00d7}"), "the x shows over " .. id)
+  assert(T.rects[1] == "#10141aff", "solid under the pointer: " .. T.rects[1])
   han._event(id, "leave")
   redraw()
   assert(not drew("\u{00d7}"), "and goes after leaving " .. id)
+  assert(T.rects[1] == "#10141a99", "faded when idle: " .. T.rects[1])
 end
 press("quota.title")
 local strip = find("quota.panel")
