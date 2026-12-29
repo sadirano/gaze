@@ -49,7 +49,8 @@ If you need a new segment that requires spawning something, put it behind
 | `src/stdio.zig` | stdout and stderr as Windows needs them driven: mode-checked handles, and a quiet exit once the reader is gone |
 | `src/quota.zig` | appends each source's quota samples to its own durable log, deduped, under a lock on the state file |
 | `src/codex_quota.zig` | `gaze codex-quota`: the JSON-RPC collector. Never on the render path |
-| `src/codex_reset.zig` | `gaze codex-reset`: hoots an unscheduled Codex reset seen in its log, and new forum topics about one. Run by a job, never on the render path |
+| `src/codex_reset.zig` | `gaze codex-reset`: hoots on new forum topics about Codex resets |
+| `src/quota_alerts.zig` | `gaze quota-alerts`: scheduled quota alerts, Claude hook inbox, and status-line marks |
 | `src/agy_quota.zig` | `gaze agy-quota`: asks `agy usage --json` and records the Gemini windows. Never on the render path |
 | `src/zai_quota.zig` | `gaze zai-quota`: fetches the Z AI credit-usage endpoint. Never on the render path |
 | `src/codex_peek.zig` | Codex's limits, read from its session transcripts. Cached |
@@ -94,11 +95,17 @@ while a window runs, lower usage and missing readings cannot replace its last
 reading, unless the same sample raises another running window (only the
 freshest session can) and the drop exceeds `drop_noise_pct` (5 points, well above one-point rounding flips). Idle 0% windows also keep their reset against countdown jitter until
 usage appears, but a used window that reads 0% with a later reset was reset
-early and takes the new window at once. A direct answer from the source
-(`Sample.direct`, set by `agy_quota.zig`) cannot be an idle session's replay, so it
+early and takes the new window at once. A direct answer from a collector
+(`Sample.direct`) cannot be an idle session's replay, so it
 may lower a running window by itself: Agy refills an allowance without moving
-its reset. The row that did so carries `!direct`, which readers honour. Reports, pace, and peers reconcile the log rows they read with
-the same rule; old noisy rows stay on disk.
+its reset. The log marks those accepted drops with `!direct` so reconciling
+readers take them too. Each answered window also has a raw
+`!answer=name=pct@reset` field, even when the level stays unchanged. The reset
+suffix is optional. Carried windows have no answer field. Writer state keeps
+observation time per window. Collectors retry a busy writer lock for up to
+25 ms and report an error if their answer fails to append. Renders never wait.
+`!obs` records the oldest carried observation in each log row. A running
+window restated within five points confirms the held level.
 
 **A payload shape is not guessable from the outside.** Set `GAZE_DUMP_PAYLOAD`
 to a path and run one session of the tool: it writes the raw stdin there every
@@ -193,6 +200,67 @@ and render a list in its own order; Z AI is a peer (`Z`). `GAZE_QUOTA_NOW` overr
 tests. Missing logs appear as unsampled buckets; this command is never called
 from the status-line render path (its log parser and ratio learner are, through
 `pace.zig`, behind the pace cache).
+
+## gaze quota-alerts
+
+Run `gaze quota-alerts check` once a minute after the quota collectors.
+It uses reconciled rows for Claude. For Codex, Agy, and Z AI, it compares
+consecutive raw collector answers per window. Collector answers alone
+determine refills, usage and reset expiry, and confirmation age for those
+tools. Session data and legacy rows without answer fields supply no answers.
+A weekly drop of at least 20 points qualifies when the previous reset is
+more than 120 seconds ahead of the drop, using the preceding answer’s raw
+reset for collectors. Unchanged and later resets qualify.
+Reset differences of up to 120 seconds count as the same window.
+Each event sends a hoot at level `alert` with tag `gaze`. A newer refill
+replaces the active event for the same weekly window. An event ends when
+usage reaches 80% or the current reset arrives. An idle Z AI refill without
+a reset alerts immediately with “Reset time unknown” and expires after
+seven days unless usage reaches 80% or a credible reset becomes available.
+A later reset updates expiry and adds no hoot.
+The status line reads only `quota-alerts.state` to show a `refill:<tool>` mark
+for each active event.
+
+Use `gaze quota-alerts inbox` as a Claude Code `UserPromptSubmit` command hook.
+It reads `session_id` from stdin, prints each active refill once per session,
+and asks Claude to inform the user, propose fitting `may` items for that
+tool, and wait for permission to start. It exits 0 and spawns nothing.
+
+Codex, Agy, and Z AI also get one `warn` hoot per unconfirmed episode.
+The oldest outstanding collector answer determines confirmation age. A log
+with no collector answers starts aging when the checker first finds it. At 30 minutes without
+confirmation, two failing checks at least five minutes apart are required.
+Sleep or a gap over six minutes restarts that wait. A new confirmation ends
+the episode once the readings are fresh. An answer that omits a window leaves
+that window's age in place until its known reset passes. Missing logs and tools outside `GAZE_SOURCES` are
+skipped. Restricted checks preserve the skipped sources' events and seen marks
+until their pending rows have been processed. An unreadable log keeps its prior
+state while the other sources continue. The inbox and status line apply the same filter,
+and an event hidden by the inbox filter stays eligible for delivery.
+
+Known limits
+
+- A restricted check after sleep or an outage can leave a skipped source’s warning delay running.
+- Separate confirmations after clock rollback can leave a warning latched.
+- If the first check that would cover a source cannot read its log, a refill recorded just before that check can be missed.
+- A failed check reports nothing and exits 0; its alerts wait for the next check that succeeds.
+
+The first check seeds state silently, as does recovery from old or damaged
+state or an invalid log cursor. Check verifies the saved row at its byte
+offset and reads complete appended rows in 64 KiB chunks, in file order.
+This includes rows recorded after a clock rollback. A newly appearing source
+can alert on transitions since it was first found missing.
+State lives in `GAZE_QUOTA_DIR` or the usual quota directory. A separate
+lock serializes check and inbox updates. State is atomically replaced before
+any hoot or hook output. Marks are kept per event and pruned as events end.
+At 256 marked sessions, the least recently notified session is evicted to
+admit a new one. An evicted session can receive an active event again.
+State over 2 MiB is treated as damaged. The limit allows ample room for the
+256 session IDs and their active delivery records.
+`GAZE_QUOTA_NOW` sets the test clock.
+
+`gaze codex-reset` keeps the forum search. Quota alerts own refill detection
+from logs for all four tools.
 
 ## gaze-db
 

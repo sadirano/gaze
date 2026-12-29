@@ -405,37 +405,20 @@ Codex's runtime even when it can read project files.
 ### `gaze codex-reset`: early warning of a Codex reset
 
 Meant for a job every 30 minutes, never the status line. It hoots (warn, tag
-`gaze`) once per event and prints the message:
-
-- an unscheduled reset in `quota-codex.log`: a window that was at least 5%
-  used reads ~0% (at most 1%) before its previous reading's reset. With no state
-  yet, only a drop in the last 24 hours counts; `codex-reset.state` remembers
-  the last one reported.
-- new topics on community.openai.com whose title mentions a reset, from its
-  search JSON for "codex reset". `codex-reset-seen.txt` keeps the last 500
-  topic URLs; the first run fills it without hooting.
+`gaze`) once per event and prints the message for new topics on
+community.openai.com whose title mentions a reset, from its search JSON for
+"codex reset". `codex-reset-seen.txt` keeps the last 500 topic URLs. The first
+run fills it without hooting.
 
 ```
-gaze codex-reset                  both checks
-gaze codex-reset --no-news        only the log check, no network
+gaze codex-reset                  check the forum
 gaze codex-reset --input s.json   check a saved search response
 gaze codex-reset --help           every option
 ```
 
-A failed check is reported on stderr and exits 1; the other check still runs.
-Both state files are replaced through a `.tmp` file and a rename, and a
-search reply over 4 MiB fails the read.
-
-Known limits, accepted:
-
-- **Clock skew.** A log row's time comes from the local clock and the reset
-  time from Codex's server, with 120 s of slack. A local clock more than two
-  minutes slow can log a scheduled reset just before that slack and hoot it
-  as early.
-- **One event per row.** When 5h and 7d both drop in the same row, only the
-  7d drop is reported; with several drops in one run, only the newest hoots.
-- **No lock.** Two overlapping runs can both hoot the same event. With a job
-  every 30 minutes that needs one run to outlast the interval.
+A failed check is reported on stderr and exits 1. The seen file is replaced
+through a `.tmp` file and a rename. A search reply over 4 MiB fails the read.
+Two overlapping runs can both hoot about the same forum topic.
 
 ### Z AI
 

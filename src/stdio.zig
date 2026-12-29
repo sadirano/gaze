@@ -73,6 +73,7 @@ const sources = [_]struct { name: []const u8, text: [:0]const u8 }{
     .{ .name = "pace.zig", .text = @embedFile("pace.zig") },
     .{ .name = "peers.zig", .text = @embedFile("peers.zig") },
     .{ .name = "quota.zig", .text = @embedFile("quota.zig") },
+    .{ .name = "quota_alerts.zig", .text = @embedFile("quota_alerts.zig") },
     .{ .name = "quota_report.zig", .text = @embedFile("quota_report.zig") },
     .{ .name = "sources.zig", .text = @embedFile("sources.zig") },
     .{ .name = "sqlite.zig", .text = @embedFile("sqlite.zig") },

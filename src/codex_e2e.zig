@@ -20,6 +20,7 @@ pub fn main(init: std.process.Init) !void {
     try init.environ_map.put("GAZE_TEST_READY", ready);
     try init.environ_map.put("GAZE_DUMP_PAYLOAD", try std.fs.path.join(a, &.{ root, "must-not-exist" }));
     var count: usize = 0;
+    var answers: usize = 0;
     for ([_][]const u8{ "success", "proxy", "rpc-error", "empty", "exit", "stall", "tree" }) |mode| {
         try init.environ_map.put("GAZE_TEST_SERVER_MODE", mode);
         const tree = std.mem.eql(u8, mode, "tree");
@@ -44,8 +45,10 @@ pub fn main(init: std.process.Init) !void {
         }
         if (std.mem.indexOf(u8, res.stderr, "PRIVATE-DIAGNOSTIC") != null) return error.DiagnosticLeak;
         const content = try cwd.readFileAlloc(io, log, a, .limited(2048));
-        if (std.mem.count(u8, content, "\n") != 1) return error.DedupeFailed;
-        if (std.mem.indexOf(u8, content, "\t5h=19@4102444800\t7d=3\n") == null) return error.WrongQuota;
+        if (success) answers += 1;
+        if (std.mem.count(u8, content, "\n") != answers) return error.WrongAnswerCount;
+        const expected = "\t5h=19@4102444800\t7d=3\t!answer=5h=19@4102444800\t!answer=7d=3\n";
+        if (std.mem.count(u8, content, expected) != answers) return error.WrongQuota;
         if ((stall or tree) and std.mem.indexOf(u8, res.stderr, "CodexTimeout") == null) return error.MissingTimeout;
         if (tree) try cwd.deleteFile(io, ready);
         count += 1;

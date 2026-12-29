@@ -111,48 +111,8 @@ fn collect(a: Allocator, io: Io, env: *const std.process.Environ.Map, opts: Opti
     defer parsed.deinit();
     const windows = try normalize(a, parsed.value);
     const directory = opts.directory orelse try quota.stateDir(a, env);
-    const sample: quota.Sample = .{ .source = "codex", .now = cache.nowSeconds(io), .windows = windows };
-    try record(a, io, directory, sample);
-}
-
-fn record(a: Allocator, io: Io, directory: []const u8, sample: quota.Sample) !void {
-    // Reuse the status line's writer, then check its result: quiet write failures
-    // are right for a status line but wrong for an explicitly invoked collector.
-    quota.record(a, io, directory, sample, 300);
-    const path = try std.fs.path.join(a, &.{ directory, "quota-codex.log" });
-    const file = try Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    const size = (try file.stat(io)).size;
-    var buf: [2048]u8 = undefined;
-    const n = try file.readPositionalAll(io, &buf, size -| buf.len);
-    try verifyLastLine(buf[0..n], sample);
-}
-
-fn verifyLastLine(tail: []const u8, sample: quota.Sample) !void {
-    const trimmed = std.mem.trimEnd(u8, tail, "\r\n");
-    const begin = if (std.mem.lastIndexOfScalar(u8, trimmed, '\n')) |i| i + 1 else 0;
-    var fields = std.mem.splitScalar(u8, trimmed[begin..], '\t');
-    const ts = std.fmt.parseInt(i64, fields.next() orelse return error.SampleNotRecorded, 10) catch return error.SampleNotRecorded;
-    if (@abs(@as(i128, sample.now) - ts) > 310) return error.SampleNotRecorded;
-    var count: usize = 0;
-    while (fields.next()) |entry| {
-        if (count == sample.windows.len) return error.SampleNotRecorded;
-        const stop = std.mem.indexOfScalar(u8, entry, '@') orelse entry.len;
-        var expected: [64]u8 = undefined;
-        const w = sample.windows[count];
-        const text = try std.fmt.bufPrint(&expected, "{s}={d}", .{ w.name, w.pct });
-        if (!std.mem.eql(u8, text, entry[0..stop])) return error.SampleNotRecorded;
-        // The reset is part of the answer: a log still holding the previous
-        // window's reset has not recorded this sample, whatever the level says.
-        const logged: i64 = if (stop < entry.len)
-            std.fmt.parseInt(i64, entry[stop + 1 ..], 10) catch return error.SampleNotRecorded
-        else
-            quota.absent;
-        if ((logged == quota.absent) != (w.reset == quota.absent)) return error.SampleNotRecorded;
-        if (@abs(@as(i128, logged) - w.reset) > quota.reset_tolerance_s) return error.SampleNotRecorded;
-        count += 1;
-    }
-    if (count != sample.windows.len) return error.SampleNotRecorded;
+    const sample: quota.Sample = .{ .source = "codex", .now = cache.nowSeconds(io), .windows = windows, .direct = true };
+    try quota.recordAnswer(a, io, directory, sample);
 }
 
 fn field(v: Value, name: []const u8) ?Value {
@@ -385,31 +345,18 @@ test "Codex rejects unsafe polling arguments" {
     try std.testing.expect((try parseArgs(&.{ "--proxy", "--timeout", "0.1" })).?.proxy);
 }
 
-test "Codex records through gaze, deduplicates and reports failed writes" {
+test "the Codex collector verifies and accepts an authoritative refill" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var path_buf: [4096]u8 = undefined;
-    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const sample: quota.Sample = .{ .now = 1000, .source = "codex", .windows = try parseWindows(a, fixture) };
-    try record(a, io, path, sample);
-    const first = try tmp.dir.readFileAlloc(io, "quota-codex.log", a, .limited(2048));
-    try record(a, io, path, sample);
-    const second = try tmp.dir.readFileAlloc(io, "quota-codex.log", a, .limited(2048));
-    try std.testing.expectEqualStrings(first, second);
-    try std.testing.expect(std.mem.indexOf(u8, first, "5h=19@1789943916\t7d=3@1790530716") != null);
-    if (record(a, io, try std.fs.path.join(a, &.{ path, "quota-codex.log" }), sample)) |_| {
-        return error.TestExpectedError;
-    } else |err| switch (err) {
-        error.NotDir, error.FileNotFound => {},
-        else => return err,
-    }
-    try std.testing.expectError(error.SampleNotRecorded, verifyLastLine("2\t5h=19\t7d=3\n", sample));
-    try std.testing.expectError(error.SampleNotRecorded, verifyLastLine("1000\t5h=20\t7d=3\n", sample));
-    // Same levels, but the 5h reset is the previous window's.
-    try std.testing.expectError(error.SampleNotRecorded, verifyLastLine("1000\t5h=19@1789925916\t7d=3@1790530716\n", sample));
-    try verifyLastLine("1000\t5h=19@1789943916\t7d=3@1790530716\n", sample);
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const full = [_]quota.Window{ .{ .name = "5h", .pct = 35, .reset = 5000 }, .{ .name = "7d", .pct = 70, .reset = 9000 } };
+    try quota.recordAnswer(a, io, dir, .{ .now = 1000, .source = "codex", .windows = &full, .direct = true });
+    const refill = [_]quota.Window{.{ .name = "7d", .pct = 40, .reset = 9000 }};
+    try quota.recordAnswer(a, io, dir, .{ .now = 1060, .source = "codex", .windows = &refill, .direct = true });
+    const log = try tmp.dir.readFileAlloc(io, "quota-codex.log", a, .limited(2048));
+    try std.testing.expect(std.mem.endsWith(u8, log, "1060\t7d=40@9000\t5h=35@5000\t!obs=1000\t!direct\t!answer=7d=40@9000\n"));
 }

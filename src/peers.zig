@@ -75,7 +75,7 @@ pub fn groupTag(group: []const u8) []const u8 {
 pub const stale_after_s: i64 = 30 * 60;
 
 /// Only the tail is read: the log is append-only and a line is well under this.
-const tail_bytes = 512;
+const tail_bytes = quota.max_line;
 
 pub const Level = struct {
     /// How used the peer's most available allowance is.
@@ -145,7 +145,7 @@ pub fn parse(tail: []const u8, now: i64) ?Level {
             if (observed_at > ts) return null;
             continue;
         }
-        if (std.mem.eql(u8, f, quota.direct_mark)) continue;
+        if (std.mem.startsWith(u8, f, "!")) continue;
         const eq = std.mem.indexOfScalar(u8, f, '=') orelse return null;
         if (eq == 0) return null;
         const g = quota.groupOf(f[0..eq]);
@@ -271,7 +271,7 @@ test "parse uses the oldest carried observation for staleness" {
 }
 
 test "parse reads past the direct mark" {
-    try std.testing.expectEqual(@as(i64, 3), parse("4000\tgemini-5h=0@9000\tgemini-weekly=3@99999\t!direct\n", 4000).?.pct);
+    try std.testing.expectEqual(@as(i64, 3), parse("4000\tgemini-5h=0@9000\tgemini-weekly=3@99999\t!direct\t!answer=gemini-weekly=90@99999\n", 4000).?.pct);
 }
 
 test "read marks a carried binding window stale after another window advances" {

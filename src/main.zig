@@ -25,6 +25,7 @@ const codex_reset = @import("codex_reset.zig");
 const agy_quota = @import("agy_quota.zig");
 const zai_quota = @import("zai_quota.zig");
 const quota_report = @import("quota_report.zig");
+const quota_alerts = @import("quota_alerts.zig");
 const codex_peek = @import("codex_peek.zig");
 const peers_mod = @import("peers.zig");
 const sources_mod = @import("sources.zig");
@@ -110,6 +111,9 @@ const usage =
     \\its log is kept current from the rate_limits its own session transcripts
     \\already carry, filed under the time Codex wrote them - a file read, never a
     \\request. `gaze codex-quota` refreshes it for real.
+    \\
+    \\Active weekly quota refills show as refill:<tool>. Run quota-alerts check
+    \\after the collectors and use quota-alerts inbox for UserPromptSubmit.
     \\
     \\The quota percentages are also appended to <GAZE_QUOTA_DIR, or
     \\%APPDATA%\sadirano\gaze>\quota-<source>.log, so that pace can be computed from
@@ -229,6 +233,9 @@ fn statusLine(init: std.process.Init, out_fw: *Io.File.Writer) !void {
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "quota")) {
         return quota_report.run(init, args[2..]);
+    }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "quota-alerts")) {
+        return quota_alerts.run(init, args[2..]);
     }
     if (args.len > 1 and (std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "-V"))) {
         try out.writeAll("gaze " ++ build_options.version ++ "\n");
@@ -553,6 +560,12 @@ fn render(
     const q = collectQuota(root, &win_buf, now);
     const source = cfg.source orelse q.source;
     const quota_dir = quota_mod.stateDir(arena, env) catch ".";
+    const alert_now = if (env.get("GAZE_QUOTA_NOW")) |raw| std.fmt.parseInt(i64, raw, 10) catch now else now;
+    const alert_sources = sources_mod.parse(arena, env.get(sources_mod.env_name)) catch null;
+    for (if (alert_sources) |enabled| quota_alerts.active(arena, io, quota_dir, alert_now, enabled) else &.{}) |event| {
+        try line.seg();
+        try line.color("1;33", try std.fmt.allocPrint(arena, "refill:{s}", .{@tagName(event.tool)}));
+    }
     // Show the level every session has seen, not only this one: an idle
     // session's payload keeps the level of its own last request.
     var shown_buf: [quota_mod.max_windows]quota_mod.Window = undefined;
@@ -1177,6 +1190,7 @@ test {
     _ = agy_quota;
     _ = zai_quota;
     _ = quota_report;
+    _ = quota_alerts;
     _ = pace;
     _ = codex_peek;
     _ = peers_mod;
