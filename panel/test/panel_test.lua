@@ -21,7 +21,8 @@ end
 -- answers for it. Everything else still comes from the real environment.
 local real_getenv = os.getenv
 os.getenv = function(k)
-  if k == "GAZE_QUOTA_DIR" then return tmp end
+  if k == "GAZE_QUOTA_DIR" then return not T.appdata and tmp or nil end
+  if k == "APPDATA" and T.appdata then return T.appdata end
   if k == "GAZE_SOURCE" then return T.source end
   return real_getenv(k)
 end
@@ -118,6 +119,36 @@ assert(drew("valid") and drew("12%") and not drew("broken") and not drew("101%")
 T.now = T.now + 1000
 start()
 assert(shown():find("sample 16m old", 1, true), "old samples are marked: " .. shown())
+
+-- `quota all`: one row per vendor with a log, each window under its own name.
+T.source = "all"
+T.now = 1789925852
+write(tmp .. "/quota-claude.log", "1789925852\t5h=21@1789942200\t7d=51@1790434800\n")
+write(tmp .. "/quota-codex.log", "1789925852\t5h=99@1789925000\t7d=15@1790530716\n")
+write(tmp .. "/quota-agy.log", "1789925852\tgemini-5h=33@1789942200\tgemini-weekly=62@1790434800\t!obs=1789918652\n")
+start()
+assert(drew("Claude") and drew("21%") and drew("51%"), shown())
+assert(drew("Codex") and drew("15%"), shown())
+assert(drew("0%") and drew("has reset") and not drew("99%"), "a passed reset is an empty window: " .. shown())
+assert(drew("33%") and drew("62%"), "agy's own window names are found: " .. shown())
+assert(drew("Antigravity - 2h 00m old"), "a carried reading is dated by !obs: " .. shown())
+assert(not shown():find("Z AI", 1, true), "a vendor with no log is left out: " .. shown())
+write(tmp .. "/quota-zai.log", "1789925852\tzai-5h=0\tzai-7d=100@1790434800\n")
+start()
+assert(drew("Z AI") and drew("no reset time") and drew("100%"), shown())
+for _, s in ipairs { "claude", "codex", "agy", "zai" } do assert(os.remove(tmp .. "/quota-" .. s .. ".log")) end
+os.remove(tmp .. "/quota.log")
+start()
+assert(drew("no quota log yet"), shown())
+
+-- Without GAZE_QUOTA_DIR the logs are where gaze keeps them.
+T.source, T.appdata = "claude", tmp
+fs.mkdir(tmp .. "/sadirano")
+fs.mkdir(tmp .. "/sadirano/gaze")
+write(tmp .. "/sadirano/gaze/quota-claude.log", "1789925852\t5h=44@1789942200\n")
+start()
+assert(drew("44%"), "gaze's own default folder is read: " .. shown())
+T.appdata = nil
 
 -- Every bundled script at least compiles. They ship as bytes in the exe, so a
 -- syntax error in one of them otherwise first shows up at runtime, in a

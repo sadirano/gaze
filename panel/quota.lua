@@ -3,12 +3,14 @@
 --   han run quota                        Claude (the default)
 --   han run --name quota-codex quota codex
 --   han run --name quota-agy quota agy
+--   han run --name quota-all quota all   every source, one compact row each
 --
--- Reads %LOCALAPPDATA%\gaze\quota-<source>.log (or $GAZE_QUOTA_DIR), one sample
+-- Reads %APPDATA%\sadirano\gaze\quota-<source>.log (or $GAZE_QUOTA_DIR), one sample
 -- a line: a unix timestamp, then one `<window>=<used pct>` field per allowance
 -- window, `@<reset unix>` when the payload carried one, tab separated:
 --   1789924544  5h=4@1789942200  7d=47@1790434800
 -- A window the payload did not report is simply absent from the line.
+-- `!obs=<unix>` dates a reading gaze carried over: age counts from there.
 -- gaze keeps one log per tool that reports to it, which is why the name has
 -- "claude" in it; before 2026-09-20 it kept one positional
 --   <unix now> <5h pct> <5h resets_at> <7d pct> <7d resets_at>    (-1 = absent)
@@ -46,11 +48,14 @@ local RATIO, RATIO_MIN, RATIO_MAX = 0.10, 0.02, 0.5 -- weekly points per 5h poin
 local MIN_LEARN = 10        -- 5h points of movement before the log beats RATIO
 local USABLE = 0.5          -- nobody spends every block (sleep, meetings), so
                             -- needing more than this share of them is tight
-local DIR = os.getenv("GAZE_QUOTA_DIR") or ((os.getenv("LOCALAPPDATA") or ".") .. "\\gaze")
+local DIR = os.getenv("GAZE_QUOTA_DIR") or ((os.getenv("APPDATA") or ".") .. "\\sadirano\\gaze")
 local SOURCE = core.args[2] or os.getenv("GAZE_SOURCE") or "claude"
 assert(SOURCE:match("^[%w._-]+$") and #SOURCE <= 32, "invalid quota source")
-local TITLE = ({ claude = "Claude", codex = "Codex", agy = "Antigravity" })[SOURCE] or SOURCE
-local LOG = ("%s\\quota-%s.log"):format(DIR, SOURCE)
+local TITLES = { claude = "Claude", codex = "Codex", agy = "Antigravity", zai = "Z AI", all = "All" }
+local TITLE = TITLES[SOURCE] or SOURCE
+local ALL = SOURCE == "all"
+local VENDORS = { "claude", "codex", "agy", "zai" } -- the order `quota all` shows
+local VENDOR_HEIGHT = 54
 local LOG_OLD = DIR .. "\\quota.log" -- a gaze from before the per-tool logs
 
 -- Keep all named windows, plus the legacy fields used by Claude's estimates.
@@ -59,6 +64,7 @@ local function parse(line)
   if not t then return nil end
   local s = { t = tonumber(t), p5 = -1, r5 = -1, p7 = -1, r7 = -1, windows = {} }
   if rest:find("=", 1, true) then
+    s.obs = tonumber(rest:match("!obs=(%d+)"))
     for field in rest:gmatch("[^\t]+") do
       local name, pct, reset = field:match("^([%w._-]+)=(%-?[%d.]+)@?(%d*)$")
       pct, reset = tonumber(pct), tonumber(reset) or -1
@@ -79,16 +85,16 @@ local function parse(line)
 end
 
 -- The newest samples, oldest first. The log only grows, so read its tail.
-local function read_samples()
+local function read_samples(source, bytes)
   -- Only Claude ever owned the legacy log. Falling back for another source
   -- would put Claude's usage under a Codex or Antigravity heading.
-  local f = io.open(LOG, "rb") or (SOURCE == "claude" and io.open(LOG_OLD, "rb"))
+  local f = io.open(("%s\\quota-%s.log"):format(DIR, source), "rb") or (source == "claude" and io.open(LOG_OLD, "rb"))
   if not f then return {} end
   local size = f:seek("end")
-  f:seek("set", math.max(0, size - HISTORY_BYTES))
+  f:seek("set", math.max(0, size - bytes))
   local tail = f:read("a")
   f:close()
-  local out, skip = {}, size > HISTORY_BYTES -- a mid-file read starts on a partial line
+  local out, skip = {}, size > bytes -- a mid-file read starts on a partial line
   for line in tail:gmatch("[^\r\n]+") do
     if skip then
       skip = false
@@ -265,10 +271,57 @@ local function row(x, y, label, pct, resets, now, opts)
   if line then core.text(x, y + 32, W - 20, 16, line, color, 12, text.font, 600) end
 end
 
-local samples = read_samples()
+-- One vendor's 5h or weekly window in `quota all`: label, bar, percentage and
+-- the time to its reset. A passed reset means the window is empty again.
+local function cell(x, y, label, window, now)
+  local bx, bw = x + 24, 88
+  core.text(x, y, 24, 16, label, "#9aa3ad", 12, text.font, 600)
+  core.rect(bx, y + 3, bw, 10, "#ffffff1f", 3)
+  if not window then
+    core.text(bx + bw + 4, y, 40, 16, "--", text.color, 12, text.font, text.weight)
+    return
+  end
+  local passed = window.reset >= 0 and window.reset <= now
+  local pct = passed and 0 or window.pct
+  local fill = math.floor(bw * pct / 100)
+  if fill > 0 then core.rect(bx, y + 3, fill, 10, color_for(pct), 3) end
+  core.text(bx + bw + 4, y, 40, 16, ("%d%%"):format(math.floor(pct + 0.5)), text.color, 12, text.font, text.weight)
+  local note = passed and "has reset" or window.reset >= 0 and "resets in " .. short(window.reset - now)
+    or "no reset time"
+  core.text(bx, y + 15, 134, 16, note, "#c8ccd2", 11, text.font, 400)
+end
+
+-- How long ago the reading was last confirmed, not just written.
+local function age(s, now) return now - math.min(s.obs or s.t, s.t) end
+
+local function vendor_row(x, y, vendor, now)
+  local s, short_window, weekly = vendor.sample, nil, nil
+  for _, w in ipairs(s.windows) do
+    if not short_window and w.name:match("5h$") then short_window = w end
+    if not weekly and (w.name:match("7d$") or w.name:match("weekly$")) then weekly = w end
+  end
+  local name = TITLES[vendor.source]
+  if age(s, now) > STALE then name = name .. " - " .. short(age(s, now)) .. " old" end
+  core.text(x, y, W - 20, 16, name, text.color, 13, text.font, text.weight)
+  cell(x, y + 18, "5h", short_window, now)
+  cell(x + 164, y + 18, "wk", weekly, now)
+end
+
+-- Every vendor gaze has a log for; one never sampled is left out.
+local function read_vendors()
+  local out = {}
+  for _, source in ipairs(VENDORS) do
+    local got = read_samples(source, 4096)
+    if #got > 0 then out[#out + 1] = { source = source, sample = got[#got] } end
+  end
+  return out
+end
+
+local samples = ALL and {} or read_samples(SOURCE, HISTORY_BYTES)
 local panel = han.add {
   samples = samples,
   sample = samples[#samples],
+  vendors = ALL and read_vendors() or nil,
   -- exposed for tests and for anyone extending the script
   pace = pace,
   blocks = blocks,
@@ -292,6 +345,7 @@ function eye:onenter() panel.eye_hover = true end
 function eye:onleave() panel.eye_hover = false end
 
 function panel:height()
+  if ALL then return 30 + VENDOR_HEIGHT * math.max(1, #self.vendors) end
   return 30 + ROW_HEIGHT * (self.compact and 1 or #self:windows())
 end
 
@@ -323,25 +377,33 @@ function panel:draw(sw, sh)
   core.rect(x, y, W, h, self.grab and "#1c2430f2" or "#10141ae6", 8)
 
   local header = TITLE .. " quota"
-  if not s then
+  if ALL and #self.vendors > 0 then
+    header = "Quota"
+  elseif not s then
     header = "no quota log yet"
-  elseif now - s.t > STALE then
-    header = TITLE .. " quota - sample " .. short(now - s.t) .. " old"
+  elseif age(s, now) > STALE then
+    header = TITLE .. " quota - sample " .. short(age(s, now)) .. " old"
   end
   core.text(x + 8, y + 4, W - 72, 18, header, "#9aa3ad", 12, text.font, 600)
   han.region(self, "quota.panel", x, y, W, h)
 
   -- the eye: Windows' icon font (Segoe MDL2 Assets, Windows 10 and 11) has an
   -- eye outline (View, U+E890) and a slashed eye (Hide, U+ED1A)
-  local ex, ey = x + W - 54, y + 3
-  local glyph = self.compact and "\u{ED1A}" or "\u{E890}"
-  core.text(ex, ey, 22, 20, glyph, self.eye_hover and "#ffffff" or "#9aa3ad", 14, "Segoe MDL2 Assets", 400)
-  han.region(eye, "quota.eye", ex - 2, ey - 2, 26, 24)
+  if not ALL then
+    local ex, ey = x + W - 54, y + 3
+    local glyph = self.compact and "\u{ED1A}" or "\u{E890}"
+    core.text(ex, ey, 22, 20, glyph, self.eye_hover and "#ffffff" or "#9aa3ad", 14, "Segoe MDL2 Assets", 400)
+    han.region(eye, "quota.eye", ex - 2, ey - 2, 26, 24)
+  end
 
   core.text(x + W - 24, y + 3, 20, 20, "\u{00d7}", self.hover and "#ffffff" or "#9aa3ad", 16, text.font, 600)
   han.region(close, "quota.close", x + W - 26, y + 1, 24, 24)
 
-  if s then
+  if ALL then
+    for i, vendor in ipairs(self.vendors) do
+      vendor_row(x + 10, y + 26 + (i - 1) * VENDOR_HEIGHT, vendor, now)
+    end
+  elseif s then
     for i, window in ipairs(self:windows()) do
       if self.compact and i > 1 then break end
       local opts = {}
@@ -380,7 +442,11 @@ function panel:onleave() self.hover = false end
 
 -- new samples every few seconds; countdowns and pace redraw every second
 han.every(5000, function()
-  local fresh = read_samples()
+  if ALL then
+    panel.vendors = read_vendors()
+    return true
+  end
+  local fresh = read_samples(SOURCE, HISTORY_BYTES)
   local newest = fresh[#fresh]
   -- A collector may publish two changed samples in the same second.
   if not newest then return false end
