@@ -113,7 +113,7 @@ const usage =
     \\request. `gaze codex-quota` refreshes it for real.
     \\
     \\Active weekly quota refills show as refill:<tool>. Run quota-alerts check
-    \\after the collectors and use quota-alerts inbox for UserPromptSubmit.
+    \\after the collectors.
     \\
     \\The quota percentages are also appended to <GAZE_QUOTA_DIR, or
     \\%APPDATA%\sadirano\gaze>\quota-<source>.log, so that pace can be computed from

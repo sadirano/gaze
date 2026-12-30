@@ -50,7 +50,7 @@ If you need a new segment that requires spawning something, put it behind
 | `src/quota.zig` | appends each source's quota samples to its own durable log, deduped, under a lock on the state file |
 | `src/codex_quota.zig` | `gaze codex-quota`: the JSON-RPC collector. Never on the render path |
 | `src/codex_reset.zig` | `gaze codex-reset`: hoots on new forum topics about Codex resets |
-| `src/quota_alerts.zig` | `gaze quota-alerts`: scheduled quota alerts, Claude hook inbox, and status-line marks |
+| `src/quota_alerts.zig` | `gaze quota-alerts`: scheduled quota alerts and status-line marks |
 | `src/agy_quota.zig` | `gaze agy-quota`: asks `agy usage --json` and records the Gemini windows. Never on the render path |
 | `src/zai_quota.zig` | `gaze zai-quota`: fetches the Z AI credit-usage endpoint. Never on the render path |
 | `src/codex_peek.zig` | Codex's limits, read from its session transcripts. Cached |
@@ -224,11 +224,6 @@ A later reset updates expiry and adds no hoot.
 The status line reads only `quota-alerts.state` to show a `refill:<tool>` mark
 for each active event.
 
-Use `gaze quota-alerts inbox` as a Claude Code `UserPromptSubmit` command hook.
-It reads `session_id` from stdin, prints each active refill once per session,
-and asks Claude to inform the user, propose fitting `may` items for that
-tool, and wait for permission to start. It exits 0 and spawns nothing.
-
 Codex, Agy, and Z AI also get one `warn` hoot per unconfirmed episode.
 The oldest outstanding collector answer determines confirmation age. A log
 with no collector answers starts aging when the checker first finds it. At 30 minutes without
@@ -236,10 +231,9 @@ confirmation, two failing checks at least five minutes apart are required.
 Sleep or a gap over six minutes restarts that wait. A new confirmation ends
 the episode once the readings are fresh. An answer that omits a window leaves
 that window's age in place until its known reset passes. Missing logs and tools outside `GAZE_SOURCES` are
-skipped. Restricted checks preserve the skipped sources' events and seen marks
+skipped. Restricted checks preserve the skipped sources' events
 until their pending rows have been processed. An unreadable log keeps its prior
-state while the other sources continue. The inbox and status line apply the same filter,
-and an event hidden by the inbox filter stays eligible for delivery.
+state while the other sources continue. The status line applies the same filter.
 
 Known limits
 
@@ -254,12 +248,8 @@ offset and reads complete appended rows in 64 KiB chunks, in file order.
 This includes rows recorded after a clock rollback. A newly appearing source
 can alert on transitions since it was first found missing.
 State lives in `GAZE_QUOTA_DIR` or the usual quota directory. A separate
-lock serializes check and inbox updates. State is atomically replaced before
-any hoot or hook output. Marks are kept per event and pruned as events end.
-At 256 marked sessions, the least recently notified session is evicted to
-admit a new one. An evicted session can receive an active event again.
-State over 2 MiB is treated as damaged. The limit allows ample room for the
-256 session IDs and their active delivery records.
+lock serializes checks. State is atomically replaced before any hoot. Unknown
+fields are ignored on load. State over 2 MiB is treated as damaged.
 `GAZE_QUOTA_NOW` sets the test clock.
 
 `gaze codex-reset` keeps the forum search. Quota alerts own refill detection

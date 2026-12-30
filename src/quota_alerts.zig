@@ -1,4 +1,4 @@
-//! Scheduled quota alerts and the Claude UserPromptSubmit inbox.
+//! Scheduled quota alerts and the active refills the status line marks.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -11,7 +11,6 @@ const stdio = @import("stdio.zig");
 
 pub const usage =
     \\gaze quota-alerts check   check quota logs after the collectors (every minute)
-    \\gaze quota-alerts inbox   UserPromptSubmit hook, once per active refill per session
     \\
     \\Check hoots on early weekly drops of at least 20 points and on unconfirmed
     \\readings. Codex, Agy and Z AI use collector answers. Claude uses reconciled logs.
@@ -47,12 +46,8 @@ const Tool = enum {
 const tools = std.enums.values(Tool);
 const state_name = "quota-alerts.state";
 const state_version = 2;
-// Includes 256 escaped 128-byte session IDs and their u64 delivery IDs.
-// Even 65 active windows marked seen by every session fit under 512 KiB.
 const state_limit = 2 * 1024 * 1024;
 const log_chunk_size = 64 * 1024;
-const max_sessions = 256;
-const session_limit = 128;
 const stale_s = 30 * 60;
 const confirm_delay_s = 5 * 60;
 const outage_s = confirm_delay_s + 60;
@@ -68,7 +63,6 @@ const Source = struct {
     failing_since: ?i64 = null,
     warned: bool = false,
 };
-const Seen = struct { session: []const u8, ids: []const u64 = &.{} };
 pub const Event = struct {
     id: u64,
     tool: Tool,
@@ -96,7 +90,6 @@ const State = struct {
     serial: u64,
     source: [tools.len]Source,
     events: []Event,
-    seen: []Seen,
 };
 
 fn load(a: Allocator, io: Io, dir: Io.Dir) !?State {
@@ -108,8 +101,10 @@ fn load(a: Allocator, io: Io, dir: Io.Dir) !?State {
     const fingerprint = std.fmt.parseInt(u64, data[0..end], 16) catch return null;
     const body = data[end + 1 ..];
     if (std.hash.Wyhash.hash(0, body) != fingerprint) return null;
-    const state = std.json.parseFromSliceLeaky(State, a, body, .{}) catch return null;
-    if (state.version != state_version or state.checked_at < 0 or state.seen.len > max_sessions) return null;
+    // Fields this version does not know are skipped, so a state that still
+    // carries per-session marks keeps its active refills.
+    const state = std.json.parseFromSliceLeaky(State, a, body, .{ .ignore_unknown_fields = true }) catch return null;
+    if (state.version != state_version or state.checked_at < 0) return null;
     if (state.awake_at) |at| if (at < 0) return null;
     var previous_id: u64 = 0;
     for (state.events) |event| {
@@ -127,22 +122,12 @@ fn load(a: Allocator, io: Io, dir: Io.Dir) !?State {
         if (source.observed) |at| if (at < 0) return null;
         if (source.failing_since) |at| if (at < 0) return null;
     }
-    for (state.seen) |seen| {
-        if (!validSession(seen.session)) return null;
-        for (seen.ids) |id| if (id == 0 or id > state.serial) return null;
-    }
     return state;
 }
 
 fn validWindow(name: []const u8) bool {
     var safe: [quota.max_name_len]u8 = undefined;
     return std.mem.eql(u8, name, quota.writeName(&safe, name) catch return false);
-}
-
-fn validSession(session: []const u8) bool {
-    if (session.len == 0 or session.len > session_limit) return false;
-    for (session) |c| if (std.ascii.isControl(c)) return false;
-    return true;
 }
 
 fn save(a: Allocator, io: Io, dir: Io.Dir, state: State) !void {
@@ -189,7 +174,7 @@ fn update(a: Allocator, io: Io, dir: Io.Dir, now: i64, awake: ?i64, enabled: sou
     const held = try lock(io, dir);
     defer held.close(io);
     const old = try load(a, io, dir);
-    var state = old orelse State{ .version = state_version, .checked_at = now, .awake_at = awake, .serial = 0, .source = @splat(.{}), .events = &.{}, .seen = &.{} };
+    var state = old orelse State{ .version = state_version, .checked_at = now, .awake_at = awake, .serial = 0, .source = @splat(.{}), .events = &.{} };
     if (now < 0) return &.{};
     const gap = now - state.checked_at;
     const resumed = if (awake != null and state.awake_at != null)
@@ -217,7 +202,6 @@ fn update(a: Allocator, io: Io, dir: Io.Dir, now: i64, awake: ?i64, enabled: sou
     state.checked_at = now;
     state.awake_at = awake;
     state.events = events.items;
-    state.seen = try pruneSeen(a, state);
     try save(a, io, dir, state);
     return notes.items;
 }
@@ -227,24 +211,6 @@ fn dropTool(events: *std.ArrayList(Event), tool: Tool) void {
     while (i < events.items.len) {
         if (events.items[i].tool != tool) i += 1 else _ = events.orderedRemove(i);
     }
-}
-
-fn hasSeen(seen: Seen, id: u64) bool {
-    return std.mem.indexOfScalar(u64, seen.ids, id) != null;
-}
-
-fn pruneSeen(a: Allocator, state: State) ![]Seen {
-    var count: usize = 0;
-    for (state.seen) |seen| {
-        var ids: std.ArrayList(u64) = .empty;
-        for (state.events) |event| {
-            if (hasSeen(seen, event.id)) try ids.append(a, event.id);
-        }
-        if (ids.items.len == 0) continue;
-        state.seen[count] = .{ .session = seen.session, .ids = ids.items };
-        count += 1;
-    }
-    return state.seen[0..count];
 }
 
 fn validCursor(io: Io, file: Io.File, size: u64, cursor: Cursor) !bool {
@@ -483,48 +449,6 @@ fn checkConfirmation(a: Allocator, tool: Tool, now: i64, observed: i64, source: 
     });
 }
 
-fn readSession(a: Allocator, input: *Io.Reader) ![]const u8 {
-    // The prompt can be large. Stream past it and keep only the session id.
-    var json = std.json.Reader.init(a, input);
-    defer json.deinit();
-    const payload = try std.json.parseFromTokenSourceLeaky(struct { session_id: []const u8 }, a, &json, .{
-        .ignore_unknown_fields = true,
-        .max_value_len = session_limit,
-    });
-    return payload.session_id;
-}
-
-fn inbox(a: Allocator, io: Io, path: []const u8, now: i64, session: []const u8, enabled: sources.Sources) ![]const u8 {
-    if (!validSession(session)) return "";
-    const dir = try Io.Dir.cwd().openDir(io, path, .{});
-    defer dir.close(io);
-    const held = try lock(io, dir);
-    defer held.close(io);
-    var state = (try load(a, io, dir)) orelse return "";
-    var seen = std.ArrayList(Seen).fromOwnedSlice(try pruneSeen(a, state));
-    const index = for (seen.items, 0..) |mark, i| {
-        if (std.mem.eql(u8, mark.session, session)) break i;
-    } else seen.items.len;
-    const mark = if (index < seen.items.len) seen.items[index] else Seen{ .session = session };
-    var output: std.Io.Writer.Allocating = .init(a);
-    var delivered: std.ArrayList(u64) = .empty;
-    try delivered.appendSlice(a, mark.ids);
-    for (state.events) |event| {
-        if (hasSeen(mark, event.id) or !event.active(now) or !enabled.allows(@tagName(event.tool))) continue;
-        try output.writer.print("{s} Inform the user, propose fitting `may` items for {s}, and wait for the user's go. Start nothing.\n", .{
-            try event.message(a), event.tool.label(),
-        });
-        try delivered.append(a, event.id);
-    }
-    if (output.written().len == 0) return "";
-    if (index < seen.items.len) _ = seen.orderedRemove(index);
-    if (seen.items.len == max_sessions) _ = seen.orderedRemove(0);
-    try seen.append(a, .{ .session = session, .ids = delivered.items });
-    state.seen = seen.items;
-    try save(a, io, dir, state);
-    return output.written();
-}
-
 extern "kernel32" fn QueryUnbiasedInterruptTime(ticks: *u64) callconv(.winapi) std.os.windows.BOOL;
 
 fn awakeSeconds(io: Io) ?i64 {
@@ -540,7 +464,7 @@ fn awakeSeconds(io: Io) ?i64 {
 
 pub fn run(init: std.process.Init, args: []const []const u8) void {
     const io = init.io;
-    if (args.len != 1 or (!std.mem.eql(u8, args[0], "check") and !std.mem.eql(u8, args[0], "inbox"))) {
+    if (args.len != 1 or !std.mem.eql(u8, args[0], "check")) {
         stdio.write(io, usage) catch {};
         return;
     }
@@ -550,17 +474,7 @@ pub fn run(init: std.process.Init, args: []const []const u8) void {
     const clock_override = env.get("GAZE_QUOTA_NOW");
     const now = if (clock_override) |raw| std.fmt.parseInt(i64, raw, 10) catch return else cache.nowSeconds(io);
     const enabled = sources.parse(a, env.get(sources.env_name)) catch return;
-    if (std.mem.eql(u8, args[0], "check")) {
-        check(a, io, path, now, if (clock_override == null) awakeSeconds(io) else null, enabled, hoot.send) catch {};
-        return;
-    }
-    const stdin = Io.File.stdin();
-    if (stdin.isTty(io) catch false) return;
-    var buffer: [4096]u8 = undefined;
-    var reader = stdin.readerStreaming(io, &buffer);
-    const session = readSession(a, &reader.interface) catch return;
-    const output = inbox(a, io, path, now, session, enabled) catch return;
-    if (output.len > 0) stdio.write(io, output) catch {};
+    check(a, io, path, now, if (clock_override == null) awakeSeconds(io) else null, enabled, hoot.send) catch {};
 }
 
 const TestLog = struct {
@@ -599,12 +513,6 @@ const TestLog = struct {
 
     fn tick(self: TestLog, now: i64) !void {
         try check(self.a, io, self.path, now, null, .{}, recordNote);
-    }
-
-    fn messages(self: TestLog, now: i64, session: []const u8) ![]const u8 {
-        const raw = try std.json.Stringify.valueAlloc(self.a, .{ .session_id = session, .prompt = "hello" }, .{});
-        var input = Io.Reader.fixed(raw);
-        return inbox(self.a, io, self.path, now, try readSession(self.a, &input), .{});
     }
 };
 var test_notes: [8]Note = undefined;
@@ -668,7 +576,7 @@ test "answers that flip back to the week before a refill add no second alert" {
     try std.testing.expectEqual(@as(usize, 1), notes_len);
 }
 
-test "inbox delivers each refill once to each session and expires on usage or reset" {
+test "a refill alerts once and stays active until usage or reset ends it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var fixture = try TestLog.init(arena.allocator());
@@ -683,23 +591,15 @@ test "inbox delivers each refill once to each session and expires on usage or re
     try std.testing.expectEqual(@as(usize, 1), notes_len);
     try std.testing.expectEqualStrings("alert", test_notes[0].level);
     try std.testing.expect(std.mem.indexOf(u8, test_notes[0].message, "from 90% to 55% used. Quota ends") != null);
-    for ([_][]const u8{ "first", "second" }) |session| {
-        const message = try fixture.messages(1100, session);
-        try std.testing.expect(std.mem.indexOf(u8, message, "propose fitting `may` items") != null);
-        try std.testing.expect(std.mem.endsWith(u8, message, "Start nothing.\n"));
-        try std.testing.expectEqualStrings("", try fixture.messages(1100, session));
-    }
     try fixture.writeAnswers(.agy, again);
     try fixture.tick(1200);
     try std.testing.expectEqual(@as(usize, 2), notes_len);
     try std.testing.expectEqual(@as(usize, 1), active(fixture.a, TestLog.io, fixture.path, 5000, .{}).len);
     try std.testing.expectEqual(@as(usize, 0), active(fixture.a, TestLog.io, fixture.path, 5500, .{}).len);
-    try std.testing.expectEqualStrings("", try fixture.messages(5500, "after-reset"));
-    try std.testing.expect(std.mem.indexOf(u8, try fixture.messages(1200, "first"), "from 55% to 35%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, test_notes[1].message, "from 55% to 35%") != null);
     try fixture.writeAnswers(.agy, again ++ "1300 gemini-weekly=80@5500\n");
     try fixture.tick(1300);
     try std.testing.expectEqual(@as(usize, 0), active(fixture.a, TestLog.io, fixture.path, 1300, .{}).len);
-    try std.testing.expectEqualStrings("", try fixture.messages(1300, "after-80"));
     const third = again ++ "1300 gemini-weekly=80@5500\n1400 gemini-weekly=40@5500 !direct\n";
     try fixture.writeAnswers(.agy, third);
     try fixture.tick(1400);
@@ -718,10 +618,8 @@ test "first run and damaged state seed without replaying old refills" {
     const old_log = "1000 zai-7d=90@6000\n1100 zai-7d=45@6000 !direct\n";
     try fixture.writeAnswers(.zai, old_log);
     try fixture.tick(1100);
-    try std.testing.expectEqualStrings("", try fixture.messages(1100, "session"));
     try fixture.writeAnswers(.zai, old_log ++ "1200 zai-7d=15@6000 !direct\n");
     try fixture.tmp.dir.writeFile(TestLog.io, .{ .sub_path = state_name, .data = "{\"version\":1,\"events\":[" });
-    try std.testing.expectEqualStrings("", try fixture.messages(1200, "session"));
     try std.testing.expectEqual(@as(usize, 0), active(fixture.a, TestLog.io, fixture.path, 1200, .{}).len);
     try fixture.tick(1200);
     try fixture.tick(1201);
@@ -909,7 +807,7 @@ test "resetless Z AI refill delivers immediately and resolves or expires" {
         try fixture.tick(2000);
         try std.testing.expectEqual(@as(usize, 1), notes_len);
         try std.testing.expect(std.mem.endsWith(u8, test_notes[0].message, "Reset time unknown."));
-        try std.testing.expect(std.mem.indexOf(u8, try fixture.messages(2000, "session"), "Reset time unknown.") != null);
+        try std.testing.expect(active(fixture.a, TestLog.io, fixture.path, 2000, .{})[0].reset_unknown);
         const expiry: i64 = switch (end) {
             .timeout => 2000 + 7 * 86400,
             .usage => 2100,
@@ -923,13 +821,12 @@ test "resetless Z AI refill delivers immediately and resolves or expires" {
         if (end == .reset) {
             const event = active(fixture.a, TestLog.io, fixture.path, expiry - 1, .{})[0];
             try std.testing.expect(!event.reset_unknown);
-            try std.testing.expectEqualStrings("", try fixture.messages(2100, "session"));
         }
         try std.testing.expectEqual(@as(usize, 1), notes_len);
     }
 }
 
-test "filtering preserves events, warning history and undelivered notices" {
+test "filtering preserves events and warning history" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var fixture = try TestLog.init(arena.allocator());
@@ -951,14 +848,11 @@ test "filtering preserves events, warning history and undelivered notices" {
     const marks = active(a, io, fixture.path, 3220, claude);
     try std.testing.expectEqual(@as(usize, 1), marks.len);
     try std.testing.expectEqual(Tool.claude, marks[0].tool);
-    const filtered = try inbox(a, io, fixture.path, 3220, "session", claude);
-    try std.testing.expect(std.mem.startsWith(u8, filtered, "Claude"));
-    const other = try fixture.messages(3220, "session");
-    try std.testing.expect(std.mem.startsWith(u8, other, "Codex"));
-    try std.testing.expectEqualStrings("", try fixture.messages(3220, "session"));
+    const all = active(a, io, fixture.path, 3220, .{});
+    try std.testing.expectEqual(@as(usize, 2), all.len);
 }
 
-test "skipped expiry preserves the event and its seen marks until replay" {
+test "skipped expiry preserves the event until replay" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var fixture = try TestLog.init(arena.allocator());
@@ -971,15 +865,11 @@ test "skipped expiry preserves the event and its seen marks until replay" {
     try fixture.tick(1000);
     try fixture.writeAnswers(.codex, refill);
     try fixture.tick(1100);
-    try std.testing.expect((try fixture.messages(1100, "already-told")).len != 0);
     try fixture.writeAnswers(.codex, refill ++ "4000 7d=41@8000\n");
     try check(a, io, fixture.path, 5100, null, try sources.parse(a, "claude"), recordNote);
     try std.testing.expectEqual(@as(usize, 0), active(a, io, fixture.path, 5100, .{}).len);
-    try std.testing.expectEqualStrings("", try fixture.messages(5100, "already-told"));
     try fixture.tick(5160);
     try std.testing.expectEqual(@as(i64, 8000), active(a, io, fixture.path, 5160, .{})[0].reset);
-    try std.testing.expectEqualStrings("", try fixture.messages(5160, "already-told"));
-    try std.testing.expect((try fixture.messages(5160, "new-session")).len != 0);
     try std.testing.expectEqual(@as(usize, 1), notes_len);
 }
 
@@ -1029,12 +919,11 @@ test "oversized state is damaged and seeds silently" {
     }
     try fixture.writeAnswers(.codex, "1000 7d=90@9000\n1100 7d=40@9000\n");
     try std.testing.expectEqual(@as(usize, 0), active(fixture.a, io, fixture.path, 1100, .{}).len);
-    try std.testing.expectEqualStrings("", try fixture.messages(1100, "session"));
     try fixture.tick(1100);
     try std.testing.expectEqual(@as(usize, 0), notes_len);
 }
 
-test "active windows have no event cap and new sessions displace the oldest mark" {
+test "active windows have no event cap" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var fixture = try TestLog.init(arena.allocator());
@@ -1047,21 +936,34 @@ test "active windows have no event cap and new sessions displace the oldest mark
         const name = try std.fmt.allocPrint(a, "bucket{d}.7d", .{i});
         try applyRow(a, .codex, 1000, &.{.{ .name = name, .pct = 90, .reset = 9000 }}, &.{.{ .name = name, .pct = 40, .reset = 9000 }}, &events, &serial, &notes);
     }
-    try std.testing.expectEqual(@as(usize, 65), events.items.len);
-    const marks = try a.alloc(Seen, max_sessions);
-    for (marks, 0..) |*mark, i| mark.* = .{ .session = try std.fmt.allocPrint(a, "session{d}", .{i}), .ids = &.{1} };
-    try save(a, TestLog.io, fixture.tmp.dir, .{ .version = state_version, .checked_at = 1000, .awake_at = null, .serial = serial, .source = @splat(.{}), .events = events.items, .seen = marks });
-    try std.testing.expect((try fixture.messages(1000, "new")).len > 0);
-    try std.testing.expectEqualStrings("", try fixture.messages(1000, "new"));
-    const state = (try load(a, TestLog.io, fixture.tmp.dir)).?;
-    try std.testing.expectEqual(@as(usize, max_sessions), state.seen.len);
-    try std.testing.expectEqualStrings("session1", state.seen[0].session);
-    try fixture.write(.codex, "");
-    try fixture.tick(9000);
-    try std.testing.expectEqual(@as(usize, 0), (try load(a, TestLog.io, fixture.tmp.dir)).?.seen.len);
+    try save(a, TestLog.io, fixture.tmp.dir, .{ .version = state_version, .checked_at = 1000, .awake_at = null, .serial = serial, .source = @splat(.{}), .events = events.items });
+    try std.testing.expectEqual(@as(usize, 65), active(a, TestLog.io, fixture.path, 1000, .{}).len);
 }
 
-test "an unreadable Codex log leaves its event and delivery intact while Claude alerts" {
+test "a state with per-session marks keeps its active refill and alerts no second time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var fixture = try TestLog.init(arena.allocator());
+    defer fixture.tmp.cleanup();
+    const a = fixture.a;
+    const io = TestLog.io;
+    const before = "1000 7d=90@9000\n";
+    try fixture.writeAnswers(.codex, before);
+    try fixture.tick(1000);
+    try fixture.writeAnswers(.codex, before ++ "1100 7d=40@9000\n");
+    try fixture.tick(1100);
+    const saved = try fixture.tmp.dir.readFileAlloc(io, state_name, a, .limited(state_limit));
+    const body = saved[std.mem.indexOfScalar(u8, saved, '\n').? + 1 ..];
+    const marked = try std.fmt.allocPrint(a, "{s},\"seen\":[{{\"session\":\"old\",\"ids\":[1]}}]}}", .{body[0 .. body.len - 1]});
+    const data = try std.fmt.allocPrint(a, "{x}\n{s}", .{ std.hash.Wyhash.hash(0, marked), marked });
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = state_name, .data = data });
+    try std.testing.expectEqual(@as(usize, 1), active(a, io, fixture.path, 1100, .{}).len);
+    try fixture.tick(1160);
+    try std.testing.expectEqual(@as(i64, 40), active(a, io, fixture.path, 1160, .{})[0].to);
+    try std.testing.expectEqual(@as(usize, 1), notes_len);
+}
+
+test "an unreadable Codex log leaves its event intact while Claude alerts" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var fixture = try TestLog.init(arena.allocator());
@@ -1073,7 +975,6 @@ test "an unreadable Codex log leaves its event and delivery intact while Claude 
     try fixture.tick(1000);
     try fixture.writeAnswers(.codex, codex ++ "1100 7d=40@9000\n");
     try fixture.tick(1100);
-    try std.testing.expect((try fixture.messages(1100, "session")).len != 0);
     const before = (try load(fixture.a, io, fixture.tmp.dir)).?;
     const dir = fixture.tmp.dir;
     try dir.rename("quota-codex.log", dir, "saved.log", io);
@@ -1084,7 +985,6 @@ test "an unreadable Codex log leaves its event and delivery intact while Claude 
     const idx = @backingInt(Tool.codex);
     try std.testing.expectEqualDeep(before.source[idx], after.source[idx]);
     try std.testing.expectEqualDeep(before.events[0], after.events[0]);
-    try std.testing.expectEqualDeep(before.seen, after.seen);
     try std.testing.expectEqual(@as(usize, 2), notes_len);
     try std.testing.expect(std.mem.startsWith(u8, test_notes[1].message, "Claude"));
     try fixture.tick(1201);
