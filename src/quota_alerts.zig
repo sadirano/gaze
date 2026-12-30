@@ -327,7 +327,11 @@ fn replay(
             row.windows;
         // Names must survive the next read of the reusable chunk.
         var answers: [quota.max_windows]quota.Window = undefined;
-        for (current, answers[0..current.len]) |w, *answer| {
+        var answered: usize = 0;
+        for (current) |w| {
+            if (tool != .claude) if (findWindow(windows.items, w.name)) |old| if (outdated(old, w, row.now)) continue;
+            const answer = &answers[answered];
+            answered += 1;
             const entry = try names.getOrPut(a, w.name);
             if (!entry.found_existing) {
                 entry.value_ptr.* = try a.dupe(u8, w.name);
@@ -344,7 +348,7 @@ fn replay(
                     answer.reset = old.reset;
             }
         }
-        const readings = answers[0..current.len];
+        const readings = answers[0..answered];
         if (announce and readings.len != 0) try applyRow(a, tool, row.now, windows.items, readings, events, serial, notes);
 
         if (tool == .claude) {
@@ -393,6 +397,14 @@ fn replay(
             _ = events.orderedRemove(i);
         } else i += 1;
     }
+}
+
+/// A server can keep serving the week before a refill for a few minutes. A
+/// running window's reset never moves back, so such an answer is skipped until
+/// nothing newer has been answered for `stale_s`.
+fn outdated(old: quota.Window, w: quota.Window, at: i64) bool {
+    const reset = old.answered_reset orelse old.reset;
+    return w.reset > at and reset -| w.reset > quota.reset_tolerance_s and at - old.observed_at < stale_s;
 }
 
 fn applyRow(
@@ -631,6 +643,29 @@ test "weekly refill threshold, reset jitter and scheduled boundary" {
         try fixture.tick(1101);
         try std.testing.expectEqual(case.count, notes_len);
     }
+}
+
+test "answers that flip back to the week before a refill add no second alert" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var fixture = try TestLog.init(arena.allocator());
+    defer fixture.tmp.cleanup();
+    const before = "1000 7d=81@500000\n";
+    const flips = before ++ "1060 7d=0@600000\n1120 7d=81@500000\n1180 7d=0@600120\n1240 7d=81@500000\n1300 7d=0@600240\n";
+    try fixture.writeAnswers(.codex, before);
+    try fixture.tick(1000);
+    try fixture.writeAnswers(.codex, flips);
+    try fixture.tick(1300);
+    try std.testing.expectEqual(@as(usize, 1), notes_len);
+    try std.testing.expectEqual(@as(usize, 1), active(fixture.a, TestLog.io, fixture.path, 1300, .{}).len);
+    // An old week that stays for half an hour is the real one again.
+    try fixture.writeAnswers(.codex, flips ++ "3099 7d=81@500000\n");
+    try fixture.tick(3099);
+    try std.testing.expectEqual(@as(usize, 1), active(fixture.a, TestLog.io, fixture.path, 3099, .{}).len);
+    try fixture.writeAnswers(.codex, flips ++ "3099 7d=81@500000\n3100 7d=81@500000\n");
+    try fixture.tick(3100);
+    try std.testing.expectEqual(@as(usize, 0), active(fixture.a, TestLog.io, fixture.path, 3100, .{}).len);
+    try std.testing.expectEqual(@as(usize, 1), notes_len);
 }
 
 test "inbox delivers each refill once to each session and expires on usage or reset" {

@@ -212,6 +212,9 @@ A weekly drop of at least 20 points qualifies when the previous reset is
 more than 120 seconds ahead of the drop, using the preceding answer’s raw
 reset for collectors. Unchanged and later resets qualify.
 Reset differences of up to 120 seconds count as the same window.
+A collector answer whose reset moves back further than that is the week before
+the refill, still being served. It is skipped until it has persisted for 30
+minutes since the last newer answer.
 Each event sends a hoot at level `alert` with tag `gaze`. A newer refill
 replaces the active event for the same weekly window. An event ends when
 usage reaches 80% or the current reset arrives. An idle Z AI refill without
