@@ -24,6 +24,8 @@ os.getenv = function(k)
   if k == "GAZE_QUOTA_DIR" then return not T.appdata and tmp or nil end
   if k == "APPDATA" and T.appdata then return T.appdata end
   if k == "GAZE_SOURCE" then return T.source end
+  if k == "GAZE_LINE_SOURCES" then return T.line_sources end
+  if k == "GAZE_SOURCES" then return T.sources end
   return real_getenv(k)
 end
 
@@ -177,6 +179,18 @@ assert(not shown():find("Z AI", 1, true), "a vendor with no log is left out: " .
 write(tmp .. "/quota-zai.log", "1789925852\tzai-5h=0\tzai-7d=100@1790434800\n")
 start()
 assert(drew("Z AI") and drew("no reset time") and drew("100%"), shown())
+T.line_sources, T.sources = " Claude, agy ,codex", "zai"
+start()
+assert(drew("Claude") and drew("Codex") and shown():find("Antigravity", 1, true) and not drew("Z AI"), "GAZE_LINE_SOURCES filters: " .. shown())
+T.line_sources = nil
+start()
+assert(drew("Z AI") and not drew("Claude"), "GAZE_SOURCES is the fallback: " .. shown())
+for _, raw in ipairs { "", "auto", "claude,gpt" } do
+  T.line_sources = raw
+  start()
+  assert(drew("Z AI") and drew("Claude"), "all vendors for '" .. raw .. "': " .. shown())
+end
+T.line_sources, T.sources = nil, nil
 for _, s in ipairs { "claude", "codex", "agy", "zai" } do assert(os.remove(tmp .. "/quota-" .. s .. ".log")) end
 os.remove(tmp .. "/quota.log")
 start()

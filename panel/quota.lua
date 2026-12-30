@@ -333,11 +333,29 @@ local function vendor_row(x, y, vendor, now)
   cell(x + 164, y + 18, "wk", weekly, now)
 end
 
--- Every vendor gaze has a log for; one never sampled is left out.
+-- The tools `quota all` may show: GAZE_LINE_SOURCES, else GAZE_SOURCES, as
+-- gaze's status line reads them. Nil is all, also for a list with a bad name.
+local function allowed()
+  local raw = (os.getenv("GAZE_LINE_SOURCES") or os.getenv("GAZE_SOURCES") or ""):lower()
+  if raw:match("^%s*auto%s*$") then return nil end
+  local known, list = {}, nil
+  for _, source in ipairs(VENDORS) do known[source] = true end
+  for part in raw:gmatch("[^,]+") do
+    local name = part:match("^%s*(.-)%s*$")
+    if name ~= "" then
+      if not known[name] then return nil end
+      list = list or {}
+      list[name] = true
+    end
+  end
+  return list
+end
+
+-- Every allowed vendor gaze has a log for; one never sampled is left out.
 local function read_vendors()
-  local out = {}
+  local out, list = {}, allowed()
   for _, source in ipairs(VENDORS) do
-    local got = read_samples(source, 4096)
+    local got = (not list or list[source]) and read_samples(source, 4096) or {}
     if #got > 0 then out[#out + 1] = { source = source, sample = got[#got] } end
   end
   return out

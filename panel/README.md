@@ -17,6 +17,10 @@ Drag the title to move the panel. Click the all-vendor title to switch between
 the full panel and the compact strip. Hover over a panel to reveal its close
 button. Han keeps the saved positions under the same instance names.
 
+The all-vendor panel shows the tools in `GAZE_LINE_SOURCES` (then
+`GAZE_SOURCES`), a comma list of `claude`, `codex`, `agy` and `zai`. Unset
+shows every tool that has a log.
+
 The installer only writes `quota.lua`. It accepts an earlier gaze install or
 a file identical to the source. Add `-- -Force` to the install command to
 replace a customized or conflicting copy. To install under a different home,
